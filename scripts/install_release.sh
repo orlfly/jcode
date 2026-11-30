@@ -56,13 +56,24 @@ if [[ -z "$hash" ]]; then
   hash="$(date +%Y%m%d%H%M%S)"
 fi
 
+# Prefer the repo build wrapper: it sizes Cargo's job count from currently
+# available memory. Plain `cargo build` uses one job per core, and on a 6-8 GiB
+# machine a cold LTO build then gets its rustc processes OOM-killed (submitted
+# as "error: could not compile jcode ... signal: 9, SIGKILL"). The wrapper is a
+# no-op for the produced binary: it forwards the same profile, manifest, and
+# build metadata, and only lowers concurrency/priority when memory is tight.
+cargo_cmd="cargo"
+if [[ -x "$repo_root/scripts/dev_cargo.sh" ]]; then
+  cargo_cmd="$repo_root/scripts/dev_cargo.sh"
+fi
+
 if [[ -n "$git_hash" ]]; then
   JCODE_BUILD_GIT_HASH="$git_hash" \
     JCODE_BUILD_GIT_DATE="$git_date" \
     JCODE_BUILD_GIT_DIRTY="$git_dirty" \
-    cargo build --profile "$profile" --manifest-path "$repo_root/Cargo.toml"
+    "$cargo_cmd" build --profile "$profile" --manifest-path "$repo_root/Cargo.toml"
 else
-  cargo build --profile "$profile" --manifest-path "$repo_root/Cargo.toml"
+  "$cargo_cmd" build --profile "$profile" --manifest-path "$repo_root/Cargo.toml"
 fi
 bin="$repo_root/target/$profile/jcode"
 
