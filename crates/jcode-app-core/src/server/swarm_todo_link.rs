@@ -272,7 +272,15 @@ pub(crate) fn assignment_brief(
     task_id: &str,
     content: &str,
 ) -> Option<String> {
-    let mut todos = crate::todo::load_todos(coordinator_session).ok()?;
+    let mut todos = match crate::todo::load_todos(coordinator_session) {
+        Ok(todos) => todos,
+        Err(error) => {
+            crate::logging::warn(&format!(
+                "Failed to load assignment todos for {coordinator_session}: {error}"
+            ));
+            return None;
+        }
+    };
     if !is_lane_task(task_id) {
         return details_for(&mut todos, task_id, content);
     }
@@ -615,7 +623,7 @@ mod tests {
     fn worker_item_save_unblocks_consumer_while_worker_lane_is_unfinished() {
         let _guard = crate::storage::lock_test_env();
         let home = tempfile::TempDir::new().unwrap();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", home.path());
         let mut consumer = laned("consumer", 2, "consumer");
         consumer.lane_after = Some(vec!["contract".into()]);
@@ -885,7 +893,7 @@ mod tests {
     fn spawn_lane_seeding_persists_only_the_explicit_phase_lane() {
         let _guard = crate::storage::lock_test_env();
         let home = tempfile::TempDir::new().unwrap();
-        let previous_home = std::env::var_os("JCODE_HOME");
+        let previous_home = jcode_env::var_os("JCODE_HOME");
         crate::env::set_var("JCODE_HOME", home.path());
         crate::todo::save_todos(
             "spawn-coordinator",

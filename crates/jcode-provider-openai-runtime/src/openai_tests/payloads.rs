@@ -510,6 +510,57 @@ fn gpt_5_6_sol_defaults_to_low_reasoning_effort() {
     assert_eq!(request["reasoning"]["effort"], serde_json::json!("low"));
 }
 
+#[test]
+fn response_request_places_instructions_by_model() {
+    use serde_json::json;
+
+    let system = "Base instructions\n\nProject-specific overlay";
+    let history = [
+        json!({"role": "user", "content": "first turn"}),
+        json!({"role": "assistant", "content": "first reply"}),
+        json!({"role": "user", "content": "follow-up"}),
+    ];
+    for (model, developer_first) in [
+        ("gpt-6.2-astra", true),
+        ("gpt-6.2-sol", true),
+        ("gpt-6.1-astra", false),
+        ("gpt-6.1-sol", false),
+        ("gpt-5.4", false),
+    ] {
+        for oauth in [false, true] {
+            let request = OpenAIProvider::build_response_request(
+                model,
+                system.into(),
+                &history,
+                &[],
+                oauth,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            let input = request["input"].as_array().unwrap();
+            if developer_first {
+                assert_eq!(request["instructions"], "", "{model}, oauth={oauth}");
+                let (first, rest) = input.split_first().unwrap();
+                assert_eq!(first["role"], "developer", "{model}, oauth={oauth}");
+                let content = &first["content"];
+                assert!(
+                    content == system
+                        || content == &json!([{"type": "input_text", "text": system}]),
+                    "unexpected developer content for {model}, oauth={oauth}: {content}"
+                );
+                assert_eq!(rest, &history, "{model}, oauth={oauth}");
+            } else {
+                assert_eq!(request["instructions"], system, "{model}, oauth={oauth}");
+                assert_eq!(input.as_slice(), &history, "{model}, oauth={oauth}");
+            }
+        }
+    }
+}
+
 /// Regression guard for issue #203: prompt overlays (`AGENTS.md`,
 /// `.jcode/prompt-overlay.md`) were silently dropped in ChatGPT/Codex OAuth
 /// mode because the provider replaced the caller's fully-built system prompt
@@ -615,8 +666,8 @@ async fn configured_swarm_root_effort_resolves_without_changing_stored_mode() {
 fn configured_swarm_root_effort_reads_real_config() {
     // Run this single test in a child process so changing config cannot race
     // other provider tests or reuse an already-initialized global config cache.
-    if std::env::var_os("JCODE_TEST_SWARM_ROOT_CHILD").is_none() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+    if jcode_env::var_os("JCODE_TEST_SWARM_ROOT_CHILD").is_none() {
+        let output = jcode_env::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 std::thread::current().name().unwrap(),

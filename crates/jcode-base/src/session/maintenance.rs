@@ -184,7 +184,7 @@ fn claim_prune_slot(base: &Path, marker_name: &str, interval_secs: u64) -> bool 
         return false;
     }
     // Touch (create or refresh) the marker to claim the slot.
-    std::fs::write(&marker, b"").is_ok()
+    jcode_storage::touch_stamp(&marker).is_ok()
 }
 
 /// Core of [`prune_scratch_dir`], parameterized on the directory and "now"

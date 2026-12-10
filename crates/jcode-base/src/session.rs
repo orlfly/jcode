@@ -27,6 +27,7 @@ mod model;
 mod parallel_messages;
 mod persistence;
 pub mod prewarm;
+mod reload_handoff;
 mod render;
 mod storage_paths;
 pub use crash::{
@@ -41,7 +42,8 @@ use journal::{PersistVectorMode, SessionJournalMeta, SessionPersistState};
 pub use maintenance::{clear_session_scratch, prune_old_session_backups, prune_scratch_dir};
 pub use memory_profile::SessionMemoryProfileSnapshot;
 use memory_profile::{
-    ContentBlockMemoryStats, SessionMemoryProfileCache, summarize_blocks, summarize_message_content,
+    ContentBlockMemoryStats, SessionMemoryProfileCache, stored_message_json_bytes,
+    summarize_blocks, summarize_message_content,
 };
 use model::SESSION_CONTEXT_PREFIX;
 pub use model::{StoredReplayEvent, StoredReplayEventKind};
@@ -53,52 +55,21 @@ pub use render::{
 };
 pub use storage_paths::session_journal_path_from_snapshot;
 pub(crate) mod resume_cache;
+pub use reload_handoff::{
+    has_reload_handoff, prune_expired_reload_handoffs, remove_reload_handoff, save_reload_handoff,
+};
 #[cfg(test)]
 pub(crate) use storage_paths::session_path_in_dir;
 use storage_paths::{estimate_json_bytes, persist_vector_mode_label};
 pub use storage_paths::{session_exists, session_journal_path, session_path};
 pub use {jcode_session_types::prompt_title, persistence::drain_saves_for_shutdown};
 
-fn stored_messages_to_messages(messages: &[StoredMessage]) -> Vec<Message> {
-    messages.iter().map(StoredMessage::to_message).collect()
-}
-
-fn message_has_tool_image(content: &[ContentBlock]) -> bool {
-    content
-        .iter()
-        .any(|block| matches!(block, ContentBlock::Image { .. }))
-        && content
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult { .. }))
-}
-
-fn is_internal_system_reminder_message(message: &StoredMessage) -> bool {
-    message
-        .content
-        .iter()
-        .find_map(|block| match block {
-            ContentBlock::Text { text, .. } => Some(text.trim_start()),
-            _ => None,
-        })
-        .is_some_and(|text| text.starts_with("<system-reminder>"))
-}
-
-fn is_visible_conversation_message(message: &StoredMessage) -> bool {
-    message.display_role.is_none()
-        && !is_internal_system_reminder_message(message)
-        && !is_scheduled_task_message(message)
-}
-
-/// Recognize scheduler prompts persisted before they received an explicit
-/// system display role. This keeps old sessions from treating them as user
-/// prompts after resume.
-pub fn is_scheduled_task_message(message: &StoredMessage) -> bool {
-    message.role == Role::User
-        && message.content.iter().any(|block| {
-            matches!(block, ContentBlock::Text { text, .. } if text.trim_start().starts_with("[Scheduled task]\n"))
-        })
-}
-
+#[path = "session/message_helpers.rs"]
+mod message_helpers;
+pub use message_helpers::{derive_session_provider_key, is_scheduled_task_message};
+use message_helpers::{
+    is_visible_conversation_message, message_has_tool_image, stored_messages_to_messages,
+};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
@@ -113,6 +84,8 @@ pub struct Session {
     /// Full assembled system prompt replacement, including an intentionally empty prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub system_prompt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_allowlist: Option<Vec<String>>,
     /// Durable logical input turn identity for per-route usage deduplication.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_usage_turn_id: Option<String>,
@@ -163,6 +136,10 @@ pub struct Session {
     /// Build hash this session is testing (if canary)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub testing_build: Option<String>,
+    /// Execution runtime this session was created under, e.g. "serverless".
+    /// Lets the resume list mark sessions that ran outside the local machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime: Option<String>,
     /// Working directory (for self-dev detection)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub working_dir: Option<String>,
@@ -230,6 +207,8 @@ struct SessionStartupStub {
     custom_title: Option<String>,
     #[serde(default)]
     system_prompt: Option<String>,
+    #[serde(default)]
+    tool_allowlist: Option<Vec<String>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     #[serde(default)]
@@ -260,6 +239,8 @@ struct SessionStartupStub {
     is_canary: bool,
     #[serde(default)]
     testing_build: Option<String>,
+    #[serde(default)]
+    runtime: Option<String>,
     #[serde(default)]
     working_dir: Option<String>,
     #[serde(default)]
@@ -294,7 +275,7 @@ fn current_working_dir_string() -> Option<String> {
 }
 
 fn env_flag_enabled(name: &str) -> bool {
-    std::env::var(name)
+    jcode_env::var(name)
         .map(|v| {
             let trimmed = v.trim();
             !trimmed.is_empty() && trimmed != "0" && !trimmed.eq_ignore_ascii_case("false")
@@ -310,46 +291,24 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-pub fn derive_session_provider_key(provider_name: &str) -> Option<String> {
-    let normalized_name = provider_name.trim().to_ascii_lowercase();
-    if normalized_name == "jcode" {
-        return Some("jcode".to_string());
-    }
-
-    if let Ok(runtime_provider) = std::env::var("JCODE_RUNTIME_PROVIDER") {
-        let runtime_provider = runtime_provider.trim().to_ascii_lowercase();
-        if !runtime_provider.is_empty() && runtime_provider != "openai-compatible" {
-            return Some(runtime_provider);
+/// Runtime label for new sessions, from the environment `--serverless` sets.
+fn current_runtime_label() -> Option<String> {
+    let value = match jcode_env::var("JCODE_SERVERLESS_RUNTIME") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => return None,
+        Err(std::env::VarError::NotUnicode(_)) => {
+            crate::logging::debug("Ignoring non-Unicode JCODE_SERVERLESS_RUNTIME label");
+            return None;
         }
-    }
-
-    if let Ok(namespace) = std::env::var("JCODE_OPENROUTER_CACHE_NAMESPACE") {
-        let namespace = namespace.trim().to_ascii_lowercase();
-        if !namespace.is_empty() {
-            return Some(namespace);
-        }
-    }
-
-    if let Ok(active) = std::env::var("JCODE_ACTIVE_PROVIDER") {
-        let active = active.trim().to_ascii_lowercase();
-        if !active.is_empty() {
-            return Some(active);
-        }
-    }
-
-    let fallback = match normalized_name.as_str() {
-        "anthropic" | "claude" | "claude cli" => "claude",
-        "openai" => "openai",
-        "github copilot" | "copilot" => "copilot",
-        "openrouter" => "openrouter",
-        "cursor" => "cursor",
-        "gemini" => "gemini",
-        "antigravity" => "antigravity",
-        "" => return None,
-        other => other,
     };
-
-    Some(fallback.to_string())
+    let value = value.trim();
+    (!value.is_empty()).then(|| {
+        if value.to_ascii_lowercase().contains("serverless") {
+            value.to_string()
+        } else {
+            format!("serverless · {value}")
+        }
+    })
 }
 
 impl Session {
@@ -357,6 +316,7 @@ impl Session {
         let mut session = Self::create_with_id(stub.id, stub.parent_id, stub.title);
         session.custom_title = stub.custom_title;
         session.system_prompt = stub.system_prompt;
+        session.tool_allowlist = stub.tool_allowlist;
         session.created_at = stub.created_at;
         session.updated_at = stub.updated_at;
         session.compaction = stub.compaction;
@@ -373,6 +333,7 @@ impl Session {
         session.autojudge_enabled = stub.autojudge_enabled;
         session.is_canary = stub.is_canary;
         session.testing_build = stub.testing_build;
+        session.runtime = stub.runtime;
         session.working_dir = stub.working_dir;
         session.original_working_dir = stub.original_working_dir;
         session.short_name = stub.short_name;
@@ -397,6 +358,7 @@ impl Session {
         let mut session = Self::create_with_id(snapshot.id, snapshot.parent_id, snapshot.title);
         session.custom_title = snapshot.custom_title;
         session.system_prompt = snapshot.system_prompt;
+        session.tool_allowlist = snapshot.tool_allowlist;
         session.created_at = snapshot.created_at;
         session.updated_at = snapshot.updated_at;
         session.messages = snapshot.messages;
@@ -414,6 +376,7 @@ impl Session {
         session.autojudge_enabled = snapshot.autojudge_enabled;
         session.is_canary = snapshot.is_canary;
         session.testing_build = snapshot.testing_build;
+        session.runtime = snapshot.runtime;
         session.working_dir = snapshot.working_dir;
         session.original_working_dir = snapshot.original_working_dir;
         session.short_name = snapshot.short_name;
@@ -436,7 +399,8 @@ impl Session {
         let message_stats =
             summarize_message_content(self.messages.iter().map(|message| &*message.content));
 
-        let session_message_json_bytes: usize = self.messages.iter().map(estimate_json_bytes).sum();
+        let session_message_json_bytes: usize =
+            self.messages.iter().map(stored_message_json_bytes).sum();
         let provider_cache_stats = summarize_message_content(
             self.provider_messages_cache
                 .iter()
@@ -445,7 +409,7 @@ impl Session {
         let provider_messages_cache_json_bytes: usize = self
             .provider_messages_cache
             .iter()
-            .map(estimate_json_bytes)
+            .map(Message::serialized_json_bytes)
             .sum();
         let provider_cache_shared_content_count = self
             .provider_messages_cache
@@ -460,10 +424,9 @@ impl Session {
         let replay_events_json_bytes: usize =
             self.replay_events.iter().map(estimate_json_bytes).sum();
         let compaction_json_bytes = self
-            .compaction
-            .as_ref()
-            .map(estimate_json_bytes)
-            .unwrap_or(0);
+            .memory_profile_cache
+            .compaction_json_bytes
+            .bytes(self.compaction.as_ref());
         let compaction_summary_bytes = self
             .compaction
             .as_ref()
@@ -603,6 +566,7 @@ impl Session {
             title: self.title.clone(),
             custom_title: self.custom_title.clone(),
             system_prompt: self.system_prompt.clone(),
+            tool_allowlist: self.tool_allowlist.clone(),
             updated_at: self.updated_at,
             compaction: self.compaction.clone(),
             compaction_unchanged: false,
@@ -621,6 +585,7 @@ impl Session {
             autojudge_enabled: self.autojudge_enabled,
             is_canary: self.is_canary,
             testing_build: self.testing_build.clone(),
+            runtime: self.runtime.clone(),
             working_dir: self.working_dir.clone(),
             original_working_dir: self.original_working_dir.clone(),
             short_name: self.short_name.clone(),
@@ -685,7 +650,7 @@ impl Session {
             .map(|prev| crate::message::extend_stable_hash(prev, message_hash))
             .unwrap_or(message_hash);
         self.memory_profile_cache.provider_cache_count += 1;
-        self.memory_profile_cache.provider_cache_json_bytes += estimate_json_bytes(&message);
+        self.memory_profile_cache.provider_cache_json_bytes += message.serialized_json_bytes();
         self.memory_profile_cache
             .provider_cache_stats
             .merge_from(&summarize_blocks(&message.content));
@@ -707,8 +672,9 @@ impl Session {
         );
 
         self.memory_profile_cache = SessionMemoryProfileCache {
+            compaction_json_bytes: self.memory_profile_cache.compaction_json_bytes.clone(),
             messages_count: self.messages.len(),
-            messages_json_bytes: self.messages.iter().map(estimate_json_bytes).sum(),
+            messages_json_bytes: self.messages.iter().map(stored_message_json_bytes).sum(),
             message_stats,
             env_snapshots_count: self.env_snapshots.len(),
             env_snapshots_json_bytes: self.env_snapshots.iter().map(estimate_json_bytes).sum(),
@@ -724,7 +690,7 @@ impl Session {
             provider_cache_json_bytes: self
                 .provider_messages_cache
                 .iter()
-                .map(estimate_json_bytes)
+                .map(Message::serialized_json_bytes)
                 .sum(),
             provider_cache_stats,
         };
@@ -740,10 +706,9 @@ impl Session {
     pub fn memory_profile_snapshot(&mut self) -> SessionMemoryProfileSnapshot {
         self.ensure_memory_profile_cache();
         let compaction_json_bytes = self
-            .compaction
-            .as_ref()
-            .map(estimate_json_bytes)
-            .unwrap_or(0);
+            .memory_profile_cache
+            .compaction_json_bytes
+            .bytes(self.compaction.as_ref());
 
         SessionMemoryProfileSnapshot {
             message_count: self.memory_profile_cache.messages_count,
@@ -809,6 +774,7 @@ impl Session {
         self.title = meta.title;
         self.custom_title = meta.custom_title;
         self.system_prompt = meta.system_prompt;
+        self.tool_allowlist = meta.tool_allowlist;
         self.updated_at = meta.updated_at;
         if !meta.compaction_unchanged {
             self.compaction = meta.compaction;
@@ -829,6 +795,7 @@ impl Session {
         self.autojudge_enabled = meta.autojudge_enabled;
         self.is_canary = meta.is_canary;
         self.testing_build = meta.testing_build;
+        self.runtime = meta.runtime;
         self.working_dir = meta.working_dir;
         self.original_working_dir = meta.original_working_dir;
         self.short_name = meta.short_name;
@@ -859,6 +826,7 @@ impl Session {
             updated_at: now,
             messages: Vec::new(),
             system_prompt: None,
+            tool_allowlist: None,
             model_usage_turn_id: None,
             compaction: None,
             provider_session_id: None,
@@ -874,6 +842,7 @@ impl Session {
             autojudge_enabled: None,
             is_canary: false,
             testing_build: None,
+            runtime: current_runtime_label(),
             working_dir: current_working_dir_string(),
             original_working_dir: None,
             short_name,
@@ -919,6 +888,7 @@ impl Session {
             updated_at: now,
             messages: Vec::new(),
             system_prompt: None,
+            tool_allowlist: None,
             model_usage_turn_id: None,
             compaction: None,
             provider_session_id: None,
@@ -934,6 +904,7 @@ impl Session {
             autojudge_enabled: None,
             is_canary: false,
             testing_build: None,
+            runtime: current_runtime_label(),
             working_dir: current_working_dir_string(),
             original_working_dir: None,
             short_name: Some(short_name),
@@ -1425,7 +1396,7 @@ request in this new forked session, using the inherited conversation only as con
 
     pub fn append_stored_message(&mut self, message: StoredMessage) {
         self.memory_profile_cache.messages_count += 1;
-        self.memory_profile_cache.messages_json_bytes += estimate_json_bytes(&message);
+        self.memory_profile_cache.messages_json_bytes += stored_message_json_bytes(&message);
         self.memory_profile_cache
             .message_stats
             .merge_from(&summarize_blocks(&message.content));
@@ -1783,68 +1754,8 @@ mod redaction;
 #[cfg(test)]
 use redaction::redact_json_value;
 
-#[derive(Debug, Deserialize)]
-struct RemoteStartupSessionSnapshot {
-    id: String,
-    #[serde(default)]
-    parent_id: Option<String>,
-    #[serde(default)]
-    title: Option<String>,
-    #[serde(default)]
-    custom_title: Option<String>,
-    #[serde(default)]
-    system_prompt: Option<String>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    #[serde(default, deserialize_with = "parallel_messages::deserialize")]
-    messages: Vec<StoredMessage>,
-    #[serde(default)]
-    compaction: Option<std::sync::Arc<StoredCompactionState>>,
-    #[serde(default)]
-    provider_session_id: Option<String>,
-    #[serde(default)]
-    provider_key: Option<String>,
-    #[serde(default)]
-    model: Option<String>,
-    #[serde(default)]
-    route_api_method: Option<String>,
-    #[serde(default)]
-    reasoning_effort: Option<String>,
-    #[serde(default)]
-    context_cap: Option<usize>,
-    #[serde(default)]
-    subagent_model: Option<String>,
-    #[serde(default)]
-    agent_model_overrides: AgentModelOverrides,
-    #[serde(default)]
-    improve_mode: Option<SessionImproveMode>,
-    #[serde(default)]
-    autoreview_enabled: Option<bool>,
-    #[serde(default)]
-    autojudge_enabled: Option<bool>,
-    #[serde(default)]
-    is_canary: bool,
-    #[serde(default)]
-    testing_build: Option<String>,
-    #[serde(default)]
-    working_dir: Option<String>,
-    #[serde(default)]
-    original_working_dir: Option<String>,
-    #[serde(default)]
-    short_name: Option<String>,
-    #[serde(default)]
-    status: SessionStatus,
-    #[serde(default)]
-    last_pid: Option<u32>,
-    #[serde(default)]
-    last_active_at: Option<DateTime<Utc>>,
-    #[serde(default)]
-    is_debug: bool,
-    #[serde(default)]
-    saved: bool,
-    #[serde(default)]
-    save_label: Option<String>,
-}
+mod remote_startup_snapshot;
+use remote_startup_snapshot::RemoteStartupSessionSnapshot;
 
 #[cfg(test)]
 #[path = "session_tests/mod.rs"]

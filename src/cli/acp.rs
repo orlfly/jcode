@@ -603,6 +603,7 @@ impl AcpRuntime {
             "session/prompt" => self.handle_session_prompt(message).await?,
             "session/cancel" => self.handle_session_cancel(message).await?,
             "session/close" => self.handle_session_close(message).await?,
+            "session/fork" => self.handle_session_fork(message).await?,
             "session/set_config_option" => self.handle_set_config_option(message).await?,
             "session/set_model" => {
                 self.handle_compat_config_option(
@@ -873,6 +874,101 @@ impl AcpRuntime {
         Ok(())
     }
 
+    async fn handle_session_fork(&self, message: JsonRpcMessage) -> Result<()> {
+        let Some(id) = message.id else {
+            return Ok(());
+        };
+        let session_id = match required_session_id(&message.params) {
+            Ok(session_id) => session_id,
+            Err(err) => {
+                self.write_error_value(id, JSONRPC_INVALID_PARAMS, err)
+                    .await?;
+                return Ok(());
+            }
+        };
+        if let Err(err) = validate_session_fork_params(&message.params) {
+            self.write_error_value(id, JSONRPC_INVALID_PARAMS, err)
+                .await?;
+            return Ok(());
+        }
+        // The persisted snapshot is authoritative: a chat may still be writing its
+        // current turn, and a fork must copy a saved conversation, never half of one.
+        let working_dir = match optional_absolute_cwd(&message.params) {
+            Ok(cwd) => cwd.map(|cwd| cwd.to_string_lossy().into_owned()),
+            Err(err) => {
+                self.write_error_value(id, JSONRPC_INVALID_PARAMS, err)
+                    .await?;
+                return Ok(());
+            }
+        };
+        let forked = tokio::task::spawn_blocking(move || {
+            let (child_id, _name) =
+                crate::server::fork_session(&session_id, working_dir.as_deref())?;
+            // ACP forks are active on the requesting connection, so the attach below
+            // needs the copy's saved directory when the client omitted `cwd`.
+            let cwd = crate::session::Session::load(&child_id)?.working_dir;
+            anyhow::Ok((child_id, cwd))
+        })
+        .await
+        .map_err(|err| err.to_string())
+        .and_then(|result| result.map_err(|err| format!("{err:#}")));
+        match forked {
+            Ok((child_id, child_cwd)) => {
+                let cwd = child_cwd.map(PathBuf::from).unwrap_or_else(|| {
+                    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+                });
+                match self
+                    .attach_existing_session(child_id.clone(), cwd, false)
+                    .await
+                {
+                    Ok(session) => {
+                        // A fork must stay addressable by the id just returned. If the
+                        // daemon attached a different (for example transient) session,
+                        // the client would resume a conversation that never reached disk.
+                        if session.session_id != child_id {
+                            self.write_error_value(
+                                id,
+                                JSONRPC_INTERNAL_ERROR,
+                                format!(
+                                    "Fork attached as '{}', expected '{child_id}'",
+                                    session.session_id
+                                ),
+                            )
+                            .await?;
+                            return Ok(());
+                        }
+                        let state = session.ui_state.lock().await.clone();
+                        self.sessions
+                            .lock()
+                            .await
+                            .insert(child_id.clone(), Arc::new(session));
+                        let mut result = json!({ "sessionId": child_id });
+                        insert_session_configuration(&mut result, &state);
+                        self.write_result(id, result).await?;
+                        self.write_available_commands(&child_id).await?;
+                    }
+                    Err(err) => {
+                        self.write_error_value(
+                            id,
+                            JSONRPC_INTERNAL_ERROR,
+                            format!("Could not activate forked session '{child_id}': {err:#}"),
+                        )
+                        .await?;
+                    }
+                }
+            }
+            Err(err) => {
+                self.write_error_value(
+                    id,
+                    JSONRPC_INTERNAL_ERROR,
+                    format!("Could not fork session: {err}"),
+                )
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn handle_set_config_option(&self, message: JsonRpcMessage) -> Result<()> {
         let Some(id) = message.id else {
             return Ok(());
@@ -1073,6 +1169,7 @@ impl AcpRuntime {
         session
             .send(&Request::Subscribe {
                 system_prompt: None,
+                tool_allowlist: None,
                 supports_pdf_panels: false,
                 supports_user_response: false,
                 supports_server_failover: true,
@@ -1163,6 +1260,7 @@ impl AcpRuntime {
         session
             .send(&Request::Subscribe {
                 system_prompt: None,
+                tool_allowlist: None,
                 supports_pdf_panels: false,
                 supports_user_response: false,
                 supports_server_failover: true,
@@ -1374,14 +1472,12 @@ impl AcpRuntime {
 
         let prompt_id = session.next_id();
         session.cancel_requested.store(false, Ordering::SeqCst);
-        {
-            let mut active = session.active_prompt_id.lock().await;
-            *active = Some(prompt_id);
-        }
+        *session.active_prompt_id.lock().await = Some(prompt_id);
 
         let send_result = session
             .send(&Request::Message {
                 id: prompt_id,
+                jarvis_voice: false,
                 content: text,
                 images,
                 system_reminder: None,
@@ -1906,12 +2002,20 @@ async fn wait_for_effort_changed(session: &DaemonSession, request_id: u64) -> Re
     loop {
         match session.read_event().await? {
             ServerEvent::Ack { .. } => {}
-            ServerEvent::ReasoningEffortChanged { id, effort, error } if id == request_id => {
+            ServerEvent::ReasoningEffortChanged {
+                id,
+                effort,
+                model,
+                error,
+            } if id == request_id => {
                 if let Some(error) = error {
                     anyhow::bail!(error);
                 }
                 let mut state = session.ui_state.lock().await;
                 state.reasoning_effort = effort;
+                if let Some(model) = model {
+                    state.model = Some(model);
+                }
                 return Ok(());
             }
             ServerEvent::Error { id, message, .. } if id == request_id => {
@@ -1923,144 +2027,13 @@ async fn wait_for_effort_changed(session: &DaemonSession, request_id: u64) -> Re
 }
 
 struct EventMapper {
-    session_id: String,
+    _session_id: String,
     profile: AcpProfile,
     current_tool_id: Option<String>,
     tool_inputs: HashMap<String, String>,
 }
 
-impl EventMapper {
-    fn new(session_id: String, profile: AcpProfile) -> Self {
-        Self {
-            session_id,
-            profile,
-            current_tool_id: None,
-            tool_inputs: HashMap::new(),
-        }
-    }
-
-    fn map_event(&mut self, event: ServerEvent) -> Vec<Value> {
-        match super::commands::unwrap_turn_event(event) {
-            ServerEvent::TextDelta { text } => vec![agent_message_chunk(text)],
-            ServerEvent::TextReplace { text } => vec![agent_message_chunk(text)],
-            // ACP chunks cannot retract prior output. Surface the corrected
-            // source links rather than silently discarding provider metadata.
-            ServerEvent::TextSuffixReplace { new_text, .. } => {
-                vec![agent_message_chunk(format!("\n{new_text}"))]
-            }
-            ServerEvent::ToolStart { id, name } => {
-                self.current_tool_id = Some(id.clone());
-                self.tool_inputs.entry(id.clone()).or_default();
-                vec![json!({
-                    "sessionUpdate": "tool_call",
-                    "toolCallId": id,
-                    "title": tool_title(&name),
-                    "kind": tool_kind(&name),
-                    "status": "pending",
-                })]
-            }
-            ServerEvent::ToolInput { id, delta } => {
-                // Older daemons omit the ID. Only those events should use the
-                // most recently started tool, since keyed streams can overlap.
-                let Some(tool_id) = id.or_else(|| self.current_tool_id.clone()) else {
-                    return Vec::new();
-                };
-                let buffer = self.tool_inputs.entry(tool_id.clone()).or_default();
-                buffer.push_str(&delta);
-                let Some(raw_input) = parse_json_object(buffer) else {
-                    return Vec::new();
-                };
-                vec![json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": tool_id,
-                    "rawInput": raw_input,
-                })]
-            }
-            ServerEvent::ToolExec { id, name } => {
-                self.current_tool_id = Some(id.clone());
-                let mut update = json!({
-                    "sessionUpdate": "tool_call_update",
-                    "toolCallId": id,
-                    "title": tool_title(&name),
-                    "kind": tool_kind(&name),
-                    "status": "in_progress",
-                });
-                if let Some(input) = self
-                    .tool_inputs
-                    .get(update["toolCallId"].as_str().unwrap_or_default())
-                    && let Some(raw_input) = parse_json_object(input)
-                    && let Some(object) = update.as_object_mut()
-                {
-                    object.insert("rawInput".to_string(), raw_input);
-                }
-                vec![update]
-            }
-            ServerEvent::ToolDone {
-                id,
-                name,
-                output,
-                error,
-            } => vec![json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": id,
-                "title": tool_title(&name),
-                "kind": tool_kind(&name),
-                "status": if error.is_some() { "failed" } else { "completed" },
-                "content": [{
-                    "type": "content",
-                    "content": {
-                        "type": "text",
-                        "text": output,
-                    }
-                }],
-                "rawOutput": {
-                    "output": output,
-                    "error": error,
-                }
-            })],
-            ServerEvent::GeneratedImage {
-                id,
-                path,
-                output_format,
-                revised_prompt,
-                ..
-            } => vec![json!({
-                "sessionUpdate": "tool_call_update",
-                "toolCallId": id,
-                "status": "completed",
-                "content": [{
-                    "type": "content",
-                    "content": {
-                        "type": "text",
-                        "text": format!("Generated image: {path} ({output_format}){}", revised_prompt.map(|prompt| format!("\nRevised prompt: {prompt}")).unwrap_or_default()),
-                    }
-                }]
-            })],
-            ServerEvent::Compaction { trigger, .. } if self.profile.is_extended() => vec![json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": {
-                    "type": "text",
-                    "text": format!("\n[Jcode compacted context: {trigger}]\n"),
-                }
-            })],
-            ServerEvent::SessionRenamed { display_title, .. } => vec![json!({
-                "sessionUpdate": "session_info_update",
-                "title": display_title,
-            })],
-            ServerEvent::McpStatus { servers } if self.profile.is_extended() => vec![json!({
-                "sessionUpdate": "agent_message_chunk",
-                "content": {
-                    "type": "text",
-                    "text": format!("\n[Jcode MCP status: {}]\n", servers.join(", ")),
-                }
-            })],
-            _ => {
-                let _ = &self.session_id;
-                Vec::new()
-            }
-        }
-    }
-}
+mod event_mapper;
 
 fn parse_json_object(input: &str) -> Option<Value> {
     let value: Value = serde_json::from_str(input).ok()?;
@@ -2112,6 +2085,7 @@ fn initialize_result(params: &Value, profile: AcpProfile) -> Value {
         },
         "sessionCapabilities": {
             "close": {},
+            "fork": {},
             "resume": {},
         }
     });
@@ -2208,6 +2182,9 @@ fn record_acp_skill_outcome(
     }
 }
 
+#[path = "acp_parameter_validation.rs"]
+mod parameter_validation;
+use parameter_validation::*;
 /// Resolve `/name [prompt]` or `$name [prompt]` to a registered skill. Returns
 /// `None` for unknown names and path-like text so it reaches the model as-is.
 fn resolve_acp_skill_invocation(
@@ -2282,109 +2259,9 @@ fn parse_acp_slash_command(text: &str) -> Option<Result<AcpSlashCommand>> {
     }
 }
 
-fn format_model_catalog(current: Option<&str>, models: &[String]) -> String {
-    if models.is_empty() {
-        return match current {
-            Some(current) => format!("Current model: `{current}`. No model catalog was reported."),
-            None => "The active provider did not report a model catalog.".to_string(),
-        };
-    }
-    let mut output = String::from("Available models:\n");
-    for model in models {
-        let selected = if Some(model.as_str()) == current {
-            " (current)"
-        } else {
-            ""
-        };
-        output.push_str(&format!("- `{model}`{selected}\n"));
-    }
-    output.pop();
-    output
-}
-
-fn prompt_from_params(
-    params: &Value,
-) -> std::result::Result<(String, Vec<(String, String)>), String> {
-    let prompt = params
-        .get("prompt")
-        .and_then(Value::as_array)
-        .ok_or_else(|| "Missing required prompt array".to_string())?;
-    let mut text_parts = Vec::new();
-    let mut images = Vec::new();
-
-    for block in prompt {
-        match block.get("type").and_then(Value::as_str) {
-            Some("text") => {
-                if let Some(text) = block.get("text").and_then(Value::as_str) {
-                    text_parts.push(text.to_string());
-                }
-            }
-            Some("image") => {
-                let mime_type = block
-                    .get("mimeType")
-                    .or_else(|| block.get("mime_type"))
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Image content block missing mimeType".to_string())?;
-                let data = block
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "Image content block missing data".to_string())?;
-                images.push((mime_type.to_string(), data.to_string()));
-            }
-            Some("resource") => {
-                if let Some(resource) = block.get("resource") {
-                    text_parts.push(format_resource_block(resource));
-                }
-            }
-            Some("resource_link") => {
-                let uri = block.get("uri").and_then(Value::as_str).unwrap_or("");
-                let name = block.get("name").and_then(Value::as_str).unwrap_or(uri);
-                text_parts.push(format!("[Resource link: {name} <{uri}>]"));
-            }
-            Some(other) => {
-                return Err(format!(
-                    "Unsupported ACP prompt content block type: {other}"
-                ));
-            }
-            None => return Err("Prompt content block missing type".to_string()),
-        }
-    }
-
-    Ok((text_parts.join("\n\n"), images))
-}
-
-fn format_resource_block(resource: &Value) -> String {
-    let uri = resource
-        .get("uri")
-        .and_then(Value::as_str)
-        .unwrap_or("resource");
-    if let Some(text) = resource.get("text").and_then(Value::as_str) {
-        format!("[Embedded resource: {uri}]\n{text}")
-    } else if let Some(blob) = resource.get("blob").and_then(Value::as_str) {
-        let mime = resource
-            .get("mimeType")
-            .or_else(|| resource.get("mime_type"))
-            .and_then(Value::as_str)
-            .unwrap_or("application/octet-stream");
-        format!(
-            "[Embedded binary resource: {uri} ({mime}, {} base64 bytes)]",
-            blob.len()
-        )
-    } else {
-        format!("[Embedded resource: {uri}]")
-    }
-}
-
-fn agent_message_chunk(text: String) -> Value {
-    json!({
-        "sessionUpdate": "agent_message_chunk",
-        "content": {
-            "type": "text",
-            "text": text,
-        }
-    })
-}
-
+#[path = "acp_prompt_content.rs"]
+mod prompt_content;
+use prompt_content::*;
 fn tool_title(name: &str) -> String {
     match name {
         "bash" => "Running shell command".to_string(),
@@ -2393,6 +2270,11 @@ fn tool_title(name: &str) -> String {
         "edit" | "multiedit" | "patch" | "apply_patch" | "replace" => "Editing files".to_string(),
         "agentgrep" | "grep" | "glob" | "ls" => "Searching workspace".to_string(),
         "webfetch" | "websearch" => "Fetching web content".to_string(),
+        "todo" => "Updating plan".to_string(),
+        "bg" => "Managing background tasks".to_string(),
+        "skill_manage" => "Loading skill".to_string(),
+        "swarm" => "Coordinating agents".to_string(),
+        "codemode" => "Running script".to_string(),
         other => other.replace('_', " "),
     }
 }
@@ -2401,9 +2283,11 @@ pub(crate) fn tool_kind(name: &str) -> &'static str {
     match name {
         "read" => "read",
         "write" | "edit" | "multiedit" | "patch" | "apply_patch" | "replace" => "edit",
-        "bash" | "bg" | "selfdev" => "execute",
+        "bash" | "bg" | "selfdev" | "codemode" => "execute",
         "agentgrep" | "grep" | "glob" | "ls" | "session_search" | "conversation_search" => "search",
-        "webfetch" | "websearch" | "codesearch" => "fetch",
+        "webfetch" | "websearch" | "codesearch" | "browser" => "fetch",
+        "skill_manage" => "read",
+        "todo" => "think",
         _ => "other",
     }
 }
@@ -2427,59 +2311,7 @@ pub(crate) async fn run_acp_command(
 }
 
 #[cfg(test)]
-mod turn_envelope_tests {
-    use super::*;
-    use crate::protocol::TurnIdentity;
-
-    fn envelope(event: ServerEvent) -> ServerEvent {
-        ServerEvent::TurnEvent {
-            identity: TurnIdentity {
-                runtime_generation: "runtime-test".into(),
-                turn_id: 7,
-            },
-            event: Box::new(event),
-        }
-    }
-
-    #[test]
-    fn mapper_preserves_explicit_wrapped_text_and_tool_events() {
-        for event in [
-            ServerEvent::TextDelta {
-                text: "hello".into(),
-            },
-            ServerEvent::ToolStart {
-                id: "tool-1".into(),
-                name: "read".into(),
-            },
-        ] {
-            let plain =
-                EventMapper::new("session".into(), AcpProfile::Standard).map_event(event.clone());
-            let wrapped = EventMapper::new("session".into(), AcpProfile::Standard)
-                .map_event(envelope(envelope(event)));
-            assert!(!plain.is_empty());
-            assert_eq!(wrapped, plain);
-        }
-    }
-
-    #[tokio::test]
-    async fn reader_unwraps_terminal_events_before_request_waiters() {
-        let (client, peer) = crate::transport::stream_pair().unwrap();
-        let (reader, writer) = client.into_split();
-        let session = DaemonSession::new("session".into(), reader, writer, 1);
-        let (_, mut peer_writer) = peer.into_split();
-        let event = envelope(envelope(ServerEvent::Done { id: 42 }));
-        let mut json = serde_json::to_string(&event).unwrap();
-        json.push('\n');
-        peer_writer.write_all(json.as_bytes()).await.unwrap();
-        tokio::time::timeout(
-            std::time::Duration::from_secs(1),
-            wait_for_done(&session, 42),
-        )
-        .await
-        .expect("wrapped Done must terminate request waiter")
-        .unwrap();
-    }
-}
+mod turn_envelope_tests;
 
 #[cfg(test)]
 mod tests;

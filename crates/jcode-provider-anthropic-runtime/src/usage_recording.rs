@@ -15,7 +15,7 @@ pub(super) fn update_usage(state: &mut SseStreamState, usage: UsageInfo) {
         .or(state.cache_creation_input_tokens);
     if let Some(tier) = usage.service_tier {
         jcode_base::logging::info(&format!("Anthropic granted service_tier={tier}"));
-        if std::env::var("JCODE_LOG_SERVICE_TIER").is_ok() {
+        if jcode_env::var("JCODE_LOG_SERVICE_TIER").is_ok() {
             eprintln!("[anthropic] granted service_tier={tier}");
         }
         state.service_tier = Some(tier);
@@ -158,7 +158,7 @@ mod tests {
                 }
             }
         }
-        let _restore = Restore(std::env::var_os("JCODE_HOME"));
+        let _restore = Restore(jcode_env::var_os("JCODE_HOME"));
         jcode_base::env::set_var("JCODE_HOME", home.path());
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -194,10 +194,9 @@ mod tests {
                             })
                             .unwrap();
                         if request.len() >= end + 4 + length {
-                            let body: serde_json::Value = serde_json::from_slice(
-                                &request[end + 4..end + 4 + length],
-                            )
-                            .unwrap();
+                            let body: serde_json::Value =
+                                serde_json::from_slice(&request[end + 4..end + 4 + length])
+                                    .unwrap();
                             assert_eq!(body["model"], "unpriced-requested-alias");
                             assert_eq!(body["max_tokens"], 1024);
                             assert_eq!(body["messages"], serde_json::json!([]));
@@ -254,6 +253,7 @@ mod tests {
                     "unpriced-requested-alias",
                     "test-session",
                     &transport,
+                    jcode_provider_core::request_compression::CompressionMode::Off,
                     &mut false,
                     label,
                 )

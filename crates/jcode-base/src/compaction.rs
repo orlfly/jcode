@@ -30,18 +30,18 @@ pub use jcode_compaction_core::{
     CHARS_PER_TOKEN, COMPACTION_THRESHOLD, CRITICAL_THRESHOLD, CompactionAction, CompactionEvent,
     CompactionStats, DEFAULT_TOKEN_BUDGET, EMBED_MAX_CHARS_PER_MSG, EMBEDDING_HISTORY_WINDOW,
     EMERGENCY_IMAGE_MAX_CHARS, EMERGENCY_TOOL_RESULT_MAX_CHARS, MANUAL_COMPACT_MIN_THRESHOLD,
-    MAX_INJECTED_CONTRACTS, MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
+    MIN_TURNS_TO_KEEP, PAYLOAD_IMAGE_CHAR_BUDGET, RECENT_TURNS_TO_KEEP,
     SEMANTIC_EMBED_CACHE_CAPACITY, SUMMARY_PROMPT, SYSTEM_OVERHEAD_TOKENS, Summary,
     TOKEN_HISTORY_WINDOW, build_compaction_prompt, build_emergency_summary_text,
     compacted_summary_text_block, content_char_count, effective_context_tokens_from_usage,
     emergency_strip_large_images, emergency_truncate_large_payloads, estimate_compaction_tokens,
-    extract_contract_entries, inject_contract_block, is_image_rejection_error,
-    is_request_payload_too_large_error, mean_embedding, measure_key_fact_coverage,
-    merge_contract_entries, message_char_count, parse_contract_block,
+    extract_contract_entries, inject_contract_block, is_context_limit_error,
+    is_image_rejection_error, is_request_payload_too_large_error, mean_embedding,
+    measure_key_fact_coverage, merge_contract_entries, message_char_count, parse_contract_block,
     preserve_protected_checkpoint_lines, render_contract_block, render_key_fact_reserve,
     reusable_cache_tokens_from_usage, safe_compaction_cutoff, semantic_cache_key,
     semantic_goal_text, semantic_message_text, strip_contract_block,
-    strip_large_images_in_contents, summary_payload_char_count,
+    strip_large_images_in_contents, summary_payload_char_count, MAX_INJECTED_CONTRACTS,
 };
 
 const HARD_THRESHOLD_PENDING_WAIT_MS: u64 = 15_000;
@@ -72,62 +72,9 @@ struct HardThresholdWait {
     timed_out: bool,
 }
 
-/// Rolling character-count estimate for the active (non-compacted) message
-/// suffix.
-///
-/// Token estimation needs the size of the live message tail without rescanning
-/// the entire history on every call, so this caches that sum next to a dirty
-/// flag. The value and the flag must always move together: previously they were
-/// two independent `CompactionManager` fields, and a code path that updated one
-/// without the other silently corrupted token accounting. Keeping the raw
-/// fields private and forcing every mutation through these named operations
-/// makes that class of bug unrepresentable.
-#[derive(Debug, Clone, Default)]
-struct ActiveCharEstimate {
-    chars: usize,
-    dirty: bool,
-}
-
-impl ActiveCharEstimate {
-    /// The currently cached character count. Only trustworthy when not dirty;
-    /// readers must consult [`Self::is_dirty`] (and any external invariants)
-    /// before relying on it.
-    fn value(&self) -> usize {
-        self.chars
-    }
-
-    /// Whether the cached value is stale and must be recomputed from history.
-    fn is_dirty(&self) -> bool {
-        self.dirty
-    }
-
-    /// Mark the cached value stale so the next read recomputes from history.
-    fn invalidate(&mut self) {
-        self.dirty = true;
-    }
-
-    /// Record an exact, freshly computed count as the trusted value.
-    fn set_exact(&mut self, chars: usize) {
-        self.chars = chars;
-        self.dirty = false;
-    }
-
-    /// Extend a trusted count by a newly appended message's characters.
-    ///
-    /// Mirrors the append-only fast path: the prior value is assumed accurate,
-    /// so the running sum stays trusted (dirty cleared).
-    fn append_exact(&mut self, chars: usize) {
-        self.chars = self.chars.saturating_add(chars);
-        self.dirty = false;
-    }
-
-    /// Reset to zero after a restore/clamp. Stays dirty when there may be active
-    /// messages whose characters have not been measured yet.
-    fn reset_pending(&mut self, maybe_has_active: bool) {
-        self.chars = 0;
-        self.dirty = maybe_has_active;
-    }
-}
+#[path = "compaction/active_char_estimate.rs"]
+mod active_char_estimate;
+use active_char_estimate::ActiveCharEstimate;
 
 /// Manages background compaction of conversation context.
 ///
@@ -181,6 +128,13 @@ pub struct CompactionManager {
     /// Used to trigger compaction with real token counts instead of only heuristics.
     observed_input_tokens: Option<u64>,
 
+    /// Learned `observed / char-estimate` ratio (f32 bits, 0 = unset).
+    /// The chars/4 heuristic undercounts code, JSON and tool schemas, which made
+    /// post-compaction reports claim ~69K while the next request was ~198K.
+    /// Kept across compactions (observed tokens are reset there) so estimates
+    /// stay honest until the provider reports again.
+    estimate_calibration: std::sync::atomic::AtomicU32,
+
     /// Last compaction event (if any)
     last_compaction: Option<CompactionEvent>,
 
@@ -190,6 +144,9 @@ pub struct CompactionManager {
 
     /// Config snapshot for mode-specific parameters
     compaction_config: crate::config::CompactionConfig,
+
+    /// Active provider name for resolving `[compaction.providers.<name>]` overrides
+    active_provider: Option<String>,
 
     // ── Proactive mode state ───────────────────────────────────────────────
     /// Rolling window of observed token counts, one entry per turn snapshot.
@@ -232,9 +189,11 @@ impl CompactionManager {
             model_token_budget: DEFAULT_TOKEN_BUDGET,
             context_cap_override: None,
             observed_input_tokens: None,
+            estimate_calibration: std::sync::atomic::AtomicU32::new(0),
             last_compaction: None,
             mode,
             compaction_config: cfg,
+            active_provider: None,
             token_history: VecDeque::with_capacity(TOKEN_HISTORY_WINDOW + 1),
             turns_since_last_compact: 0,
             embedding_history: VecDeque::with_capacity(EMBEDDING_HISTORY_WINDOW + 1),
@@ -259,6 +218,36 @@ impl CompactionManager {
         self.refresh_context_cap();
     }
 
+    /// Update the active provider name used to resolve `[compaction.providers.<name>]` overrides.
+    pub fn set_provider(&mut self, provider: &str) {
+        let trimmed = provider.trim();
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        if self.active_provider != next {
+            self.active_provider = next;
+        }
+        self.refresh_context_cap();
+    }
+
+    /// Convenience helper to update both token budget and active provider together.
+    pub fn set_budget_for_provider(&mut self, budget: usize, provider: &str) {
+        let trimmed = provider.trim();
+        self.active_provider = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        self.model_token_budget = budget;
+        self.refresh_context_cap();
+    }
+
+    pub fn active_provider(&self) -> Option<&str> {
+        self.active_provider.as_deref()
+    }
+
     /// Set the per-session context ceiling. `None` or zero restores the global cap.
     pub fn set_context_cap_override(&mut self, cap: Option<usize>) {
         self.context_cap_override = cap.filter(|cap| *cap > 0);
@@ -271,11 +260,13 @@ impl CompactionManager {
     }
 
     fn refresh_context_cap(&mut self) {
-        self.compaction_config.max_context_tokens =
-            crate::config::config().compaction.max_context_tokens;
-        let cap = self
-            .context_cap_override
-            .unwrap_or(self.compaction_config.max_context_tokens);
+        let live_cfg = &crate::config::config().compaction;
+        self.compaction_config.max_context_tokens = live_cfg.max_context_tokens;
+        self.compaction_config.providers = live_cfg.providers.clone();
+        let cap = self.context_cap_override.unwrap_or_else(|| {
+            self.compaction_config
+                .effective_max_context_tokens(self.active_provider.as_deref())
+        });
         self.token_budget = if cap > 0 {
             self.model_token_budget.min(cap)
         } else {
@@ -291,6 +282,26 @@ impl CompactionManager {
         } else {
             budget
         }
+    }
+
+    fn effective_reactive_threshold(&self) -> f32 {
+        self.compaction_config
+            .effective_reactive_threshold(self.active_provider.as_deref())
+    }
+
+    fn effective_reactive_threshold_tokens(&self) -> usize {
+        self.compaction_config
+            .effective_reactive_threshold_tokens(self.active_provider.as_deref())
+    }
+
+    fn effective_proactive_floor(&self) -> f32 {
+        self.compaction_config
+            .effective_proactive_floor(self.active_provider.as_deref())
+    }
+
+    fn effective_proactive_floor_tokens(&self) -> usize {
+        self.compaction_config
+            .effective_proactive_floor_tokens(self.active_provider.as_deref())
     }
 
     /// Get current token budget
@@ -537,9 +548,11 @@ impl CompactionManager {
 
         // 2. Either the percentage or absolute token floor permits prediction.
         let usage = self.context_usage_with(all_messages);
-        let token_floor_reached = cfg.proactive_floor_tokens > 0
-            && self.effective_token_count_with(all_messages) >= cfg.proactive_floor_tokens;
-        if usage < cfg.proactive_floor && !token_floor_reached {
+        let proactive_floor = self.effective_proactive_floor();
+        let proactive_floor_tokens = self.effective_proactive_floor_tokens();
+        let token_floor_reached = proactive_floor_tokens > 0
+            && self.effective_token_count_with(all_messages) >= proactive_floor_tokens;
+        if usage < proactive_floor && !token_floor_reached {
             return true;
         }
 
@@ -852,11 +865,34 @@ impl CompactionManager {
 
     /// Get current token estimate using the caller's message list
     pub fn token_estimate_with(&self, all_messages: &[Message]) -> usize {
+        let raw = self.raw_token_estimate_with(all_messages);
+        (raw as f64 * self.estimate_calibration() as f64) as usize
+    }
+
+    fn raw_token_estimate_with(&self, all_messages: &[Message]) -> usize {
         estimate_compaction_tokens(
             self.active_summary.as_ref(),
             self.active_message_chars_with(all_messages),
             self.token_budget,
         )
+    }
+
+    /// Multiplier applied to the char heuristic, learned from provider usage.
+    pub fn estimate_calibration(&self) -> f32 {
+        let bits = self
+            .estimate_calibration
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if bits == 0 { 1.0 } else { f32::from_bits(bits) }
+    }
+
+    fn learn_estimate_calibration(&self, raw_estimate: usize, observed: usize) {
+        // Ignore tiny samples where fixed overhead dominates the ratio.
+        if raw_estimate < 2_000 || observed == 0 {
+            return;
+        }
+        let ratio = (observed as f32 / raw_estimate as f32).clamp(1.0, 3.0);
+        self.estimate_calibration
+            .store(ratio.to_bits(), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Get current token estimate (backward compat — uses 0 messages, only summary + observed)
@@ -871,12 +907,16 @@ impl CompactionManager {
 
     /// Best-effort current token count using the caller's messages.
     pub fn effective_token_count_with(&self, all_messages: &[Message]) -> usize {
-        let estimate = self.token_estimate_with(all_messages);
         let observed = self
             .observed_input_tokens
             .and_then(|tokens| usize::try_from(tokens).ok())
             .unwrap_or(0);
-        estimate.max(observed)
+        if observed > 0 {
+            let raw = self.raw_token_estimate_with(all_messages);
+            self.learn_estimate_calibration(raw, observed);
+            return raw.max(observed);
+        }
+        self.token_estimate_with(all_messages)
     }
 
     /// Best-effort token count without message data (uses only observed tokens)
@@ -894,6 +934,13 @@ impl CompactionManager {
         self.effective_token_count_with(all_messages) as f32 / self.token_budget as f32
     }
 
+    /// Usage against the model's real window, ignoring the operator cap.
+    /// Drives synchronous (emergency) compaction only.
+    pub fn hard_context_usage_with(&self, all_messages: &[Message]) -> f32 {
+        let hard = self.model_token_budget.max(self.token_budget).max(1);
+        self.effective_token_count_with(all_messages) as f32 / hard as f32
+    }
+
     /// Get current context usage (without messages, uses observed tokens only)
     pub fn context_usage(&self) -> f32 {
         self.effective_token_count() as f32 / self.token_budget as f32
@@ -908,12 +955,13 @@ impl CompactionManager {
         let active = self.active_messages(all_messages);
         match self.mode {
             CompactionMode::Reactive => {
+                let reactive_threshold = self.effective_reactive_threshold();
+                let reactive_threshold_tokens = self.effective_reactive_threshold_tokens();
                 self.pending_task.is_none()
-                    && (self.context_usage_with(all_messages)
-                        >= self.compaction_config.reactive_threshold
-                        || (self.compaction_config.reactive_threshold_tokens > 0
+                    && (self.context_usage_with(all_messages) >= reactive_threshold
+                        || (reactive_threshold_tokens > 0
                             && self.effective_token_count_with(all_messages)
-                                >= self.compaction_config.reactive_threshold_tokens))
+                                >= reactive_threshold_tokens))
                     && active.len() > RECENT_TURNS_TO_KEEP
             }
             CompactionMode::Proactive => {
@@ -1011,7 +1059,11 @@ impl CompactionManager {
         // would only get aborted by the hard compact (its summary is computed
         // against the pre-hard-compact offsets), so skip the wasted work and the
         // risk of a stale `pending_cutoff` being applied later.
-        let usage = self.context_usage_with(all_messages);
+        // The operator cap (`max_context_tokens`) is a soft target: crossing it
+        // starts background compaction below. Synchronous hard compaction only
+        // fires near the model's real window, so a 200K cap on a 1M model never
+        // drops history while the async summary is still being produced.
+        let usage = self.hard_context_usage_with(all_messages);
         if usage >= CRITICAL_THRESHOLD {
             if self.pending_task.is_some() {
                 crate::logging::warn(&format!(
@@ -1020,7 +1072,7 @@ impl CompactionManager {
                     HARD_THRESHOLD_PENDING_WAIT_MS,
                 ));
                 let waited = self.wait_for_pending_compaction_at_hard_threshold(all_messages);
-                let post_wait_usage = self.context_usage_with(all_messages);
+                let post_wait_usage = self.hard_context_usage_with(all_messages);
                 crate::logging::info(&format!(
                     "[compaction] Hard-threshold wait complete: waited_ms={}, applied={}, timed_out={}, usage_now={:.1}%",
                     waited.waited_ms,
@@ -1743,140 +1795,19 @@ impl Default for CompactionManager {
     }
 }
 
-/// Generate summary using the provider
-async fn generate_compaction_artifact(
-    provider: Arc<dyn Provider>,
-    messages: Vec<Message>,
-    mut existing_summary: Option<Summary>,
-) -> Result<CompactionResult> {
-    let start = Instant::now();
-    if let Some(summary) = existing_summary.as_mut()
-        && let Some(encrypted_content) = summary.openai_encrypted_content.as_ref()
-        && !openai_encrypted_content_is_sendable(encrypted_content)
-    {
-        let encrypted_content_len = encrypted_content.len();
-        crate::logging::warn(&format!(
-            "[compaction] Existing OpenAI native compaction payload is oversized ({} chars); falling back to text summary",
-            encrypted_content_len,
-        ));
-        summary.openai_encrypted_content = None;
-        let fallback = openai_encrypted_content_fallback_summary(encrypted_content_len);
-        if summary.text.trim().is_empty() {
-            summary.text = fallback;
-        } else if !summary
-            .text
-            .contains("OpenAI native compaction state was discarded")
-        {
-            summary.text.push_str("\n\n");
-            summary.text.push_str(&fallback);
-        }
-    }
+#[path = "compaction/summary_generation.rs"]
+mod summary_generation;
+use summary_generation::generate_compaction_artifact;
+#[cfg(test)]
+use summary_generation::validate_compaction_summary;
 
-    if let Ok(native) = provider
-        .native_compact(
-            &messages,
-            existing_summary
-                .as_ref()
-                .map(|summary| summary.text.as_str()),
-            existing_summary
-                .as_ref()
-                .and_then(|summary| summary.openai_encrypted_content.as_deref()),
-        )
-        .await
-    {
-        if let Some(usage) = native.usage {
-            crate::telemetry::record_simple_completion_usage(
-                None,
-                provider.name(),
-                &provider.model(),
-                crate::telemetry::UsageSource::Compaction,
-                usage,
-            );
-        }
-        if let Some(encrypted_content) = native.openai_encrypted_content.as_ref()
-            && !openai_encrypted_content_is_sendable(encrypted_content)
-        {
-            crate::logging::warn(&format!(
-                "[compaction] OpenAI native compaction returned oversized encrypted_content ({} chars); falling back to text summary",
-                encrypted_content.len(),
-            ));
-        } else if native.openai_encrypted_content.is_some() || native.summary_text.is_some() {
-            let mut summary_text = native.summary_text.unwrap_or_default();
-            if !summary_text.trim().is_empty() {
-                let (repaired, preserved) = preserve_protected_checkpoint_lines(
-                    existing_summary
-                        .as_ref()
-                        .map(|summary| summary.text.as_str()),
-                    summary_text,
-                );
-                if preserved > 0 {
-                    crate::logging::warn(&format!(
-                        "[compaction] restored {preserved} protected checkpoint line(s) dropped by native compaction"
-                    ));
-                }
-                summary_text = repaired;
-                summary_text =
-                    attach_task_contracts(summary_text, &messages, existing_summary.as_ref());
-            }
-            return Ok(CompactionResult {
-                summary_text,
-                openai_encrypted_content: native.openai_encrypted_content,
-                covers_up_to_turn: messages.len(),
-                duration_ms: start.elapsed().as_millis() as u64,
-                summarized_messages: messages.len(),
-            });
-        }
-    }
+#[path = "compaction_transfer.rs"]
+mod transfer;
+pub use transfer::build_transfer_compaction_state;
 
-    let max_prompt_chars = provider.context_window().saturating_sub(4000) * CHARS_PER_TOKEN;
-    let prompt = build_compaction_prompt(&messages, existing_summary.as_ref(), max_prompt_chars);
-
-    // Generate summary using simple completion
-    let (summary, usage) = provider
-        .complete_simple_with_usage(
-            &prompt,
-            "You are a helpful assistant that summarizes conversations.",
-        )
-        .await
-        .inspect_err(|error| {
-            crate::telemetry::record_simple_completion_failure_usage(
-                None,
-                crate::telemetry::UsageSource::Compaction,
-                error,
-            );
-        })?;
-    crate::telemetry::record_simple_completion_usage(
-        None,
-        provider.name(),
-        &provider.model(),
-        crate::telemetry::UsageSource::Compaction,
-        usage,
-    );
-
-    let summary_text = validate_compaction_summary(summary)?;
-    let (summary_text, preserved) = preserve_protected_checkpoint_lines(
-        existing_summary
-            .as_ref()
-            .map(|summary| summary.text.as_str()),
-        summary_text,
-    );
-    if preserved > 0 {
-        crate::logging::warn(&format!(
-            "[compaction] restored {preserved} protected checkpoint line(s) dropped by the summarizer"
-        ));
-    }
-    let summary_text = attach_graph_memory_state(summary_text, &messages);
-    let summary_text = attach_key_fact_reserve(summary_text, &messages);
-    let summary_text = attach_task_contracts(summary_text, &messages, existing_summary.as_ref());
-
-    Ok(CompactionResult {
-        summary_text,
-        openai_encrypted_content: None,
-        covers_up_to_turn: messages.len(),
-        duration_ms: start.elapsed().as_millis() as u64,
-        summarized_messages: messages.len(),
-    })
-}
+#[cfg(test)]
+#[path = "compaction_tests.rs"]
+mod tests;
 
 /// Append the verbatim task-contract block after the checkpoint.
 ///
@@ -1996,53 +1927,3 @@ fn attach_key_fact_reserve(summary_text: String, messages: &[Message]) -> String
     out.push_str(&reserve);
     out
 }
-
-/// Reject summaries that cannot stand in for the messages they replace, such
-/// as empty output or a provider refusal (issue #2089). Returning an error makes
-/// compaction keep the original messages instead of dropping them.
-fn validate_compaction_summary(summary: String) -> Result<String> {
-    let trimmed = summary.trim();
-    if trimmed.is_empty() {
-        anyhow::bail!("compaction summary rejected: provider returned empty text");
-    }
-    if looks_like_refusal(trimmed) {
-        let preview: String = trimmed.chars().take(120).collect();
-        anyhow::bail!(
-            "compaction summary rejected: provider refusal: {:?}",
-            preview
-        );
-    }
-    Ok(summary)
-}
-
-fn looks_like_refusal(text: &str) -> bool {
-    // Only inspect the opening so a real summary that mentions an earlier
-    // refusal later on is still accepted.
-    let head: String = text.chars().take(160).collect::<String>().to_lowercase();
-    let head = head.replace('\u{2019}', "'");
-    const PATTERNS: [&str; 8] = [
-        "i'm sorry, but i can",
-        "i am sorry, but i can",
-        "sorry, but i can't",
-        "sorry, i can't",
-        "i cannot assist with",
-        "i can't assist with",
-        "i can't help with",
-        "i'm unable to help with",
-    ];
-    // Short replies are refusals if they contain a pattern anywhere. Longer
-    // ones only if they open with it.
-    if text.chars().count() < 300 {
-        PATTERNS.iter().any(|pattern| head.contains(pattern))
-    } else {
-        PATTERNS.iter().any(|pattern| head.starts_with(pattern))
-    }
-}
-
-#[path = "compaction_transfer.rs"]
-mod transfer;
-pub use transfer::build_transfer_compaction_state;
-
-#[cfg(test)]
-#[path = "compaction_tests.rs"]
-mod tests;

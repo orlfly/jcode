@@ -2,16 +2,17 @@
 //!
 //! The iOS app queues `create` (start a new session) and `message` (continue
 //! a cloud session) commands at `/v1/mobile/commands`; the Worker wakes the
-//! machine. The cloud daemon claims them here, runs each as a headless
-//! `jcode run` turn (resuming the session for follow-ups) and reports the
-//! session id back. The transcript reaches the phone through mobile sync.
+//! machine. The cloud daemon claims them here and runs each through the shared
+//! serverless agent runtime using a headless `jcode --serverless run` relay.
+//! The VM supplies the workspace execution worker, not model inference, and
+//! reports the session id back. The transcript reaches the phone through sync.
 //! `transfer` forks a synced local transcript onto this VM, with an explicit
 //! environment relocation notice before the phone's first continuation turn.
 
 use crate::mobile_sync;
 use crate::subscription_api;
 use anyhow::{Context, Result};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
@@ -314,7 +315,7 @@ pub fn touch_cloud_activity_marker() {
         return;
     }
     if let Some(path) = busy_marker()
-        && let Err(error) = std::fs::write(&path, b"")
+        && let Err(error) = jcode_storage::touch_stamp(&path)
     {
         crate::logging::warn(&format!("cloud activity marker update failed: {error}"));
     }
@@ -331,7 +332,7 @@ fn busy_marker() -> Option<PathBuf> {
 }
 
 fn workspace_dir() -> PathBuf {
-    std::env::var_os("HOME")
+    jcode_env::var_os("HOME")
         .map(PathBuf::from)
         .map(|h| h.join("workspaces"))
         .filter(|p| p.is_dir())
@@ -357,6 +358,32 @@ pub fn inherited_provider_args(args: impl IntoIterator<Item = String>) -> Vec<St
     out
 }
 
+/// Cloud mobile commands must never inherit a local-runtime opt-out from the
+/// service process. The legacy `jcode` provider is the cloud service's bootstrap
+/// identity, not a BYOK vault provider, so let the gateway select an account.
+fn cloud_turn_args(args: impl IntoIterator<Item = String>) -> Vec<String> {
+    let inherited = inherited_provider_args(args);
+    let mut out = vec!["--serverless".to_string()];
+    let mut iter = inherited.into_iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--provider" | "-p" => {
+                if let Some(provider) = iter.next() {
+                    out.push(arg);
+                    out.push(if provider == "jcode" {
+                        "auto".into()
+                    } else {
+                        provider
+                    });
+                }
+            }
+            "--provider=jcode" => out.push("--provider=auto".into()),
+            _ => out.push(arg),
+        }
+    }
+    out
+}
+
 /// Extract the session id from `jcode run --ndjson` output.
 pub fn session_id_from_ndjson_line(line: &str) -> Option<String> {
     // Non-JSON stdout is not a session-start event.
@@ -370,18 +397,75 @@ pub fn session_id_from_ndjson_line(line: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-async fn claim(client: &reqwest::Client, base: &str, key: &str) -> Result<Option<MobileCommand>> {
-    let response = client
+fn claim_request(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    machine: &str,
+) -> reqwest::RequestBuilder {
+    #[derive(Serialize)]
+    struct ClaimPayload<'a> {
+        machine: &'a str,
+    }
+    client
         .post(format!("{base}/mobile/commands/claim"))
         .bearer_auth(key)
-        .json(&serde_json::json!({ "machine": std::env::var_os("HOSTNAME").map_or_else(String::new, |name| name.to_string_lossy().into_owned()) }))
+        .json(&ClaimPayload { machine })
         .timeout(Duration::from_secs(30))
-        .send()
-        .await?;
+}
+
+async fn claim(client: &reqwest::Client, base: &str, key: &str) -> Result<Option<MobileCommand>> {
+    let request = claim_request(
+        client,
+        base,
+        key,
+        &jcode_env::var_os("HOSTNAME")
+            .map_or_else(String::new, |name| name.to_string_lossy().into_owned()),
+    );
+    let response = request.send().await?;
     if !response.status().is_success() {
         anyhow::bail!("claim returned {}", response.status());
     }
     Ok(response.json::<ClaimResponse>().await?.command)
+}
+
+// Field order matches the legacy serde_json::Value map's sorted wire keys.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum CompletionPayload<'a> {
+    Done {
+        session_id: &'a str,
+        status: &'static str,
+    },
+    Failed {
+        error: &'a str,
+        status: &'static str,
+    },
+}
+
+fn completion_request(
+    client: &reqwest::Client,
+    base: &str,
+    key: &str,
+    id: &str,
+    outcome: &Result<String>,
+) -> reqwest::RequestBuilder {
+    let request = client
+        .post(format!("{base}/mobile/commands/{id}/complete"))
+        .bearer_auth(key);
+    // json() serializes synchronously into the request body. Neither the
+    // borrowed payload nor the formatted error survives into the network await.
+    let request = match outcome {
+        Ok(session) => request.json(&CompletionPayload::Done {
+            session_id: session,
+            status: "done",
+        }),
+        Err(err) => request.json(&CompletionPayload::Failed {
+            error: &format!("{err:#}"),
+            status: "failed",
+        }),
+    };
+    request.timeout(Duration::from_secs(30))
 }
 
 async fn complete(
@@ -391,15 +475,7 @@ async fn complete(
     id: &str,
     outcome: &Result<String>,
 ) -> Result<()> {
-    let body = match outcome {
-        Ok(session) => serde_json::json!({ "status": "done", "session_id": session }),
-        Err(err) => serde_json::json!({ "status": "failed", "error": format!("{err:#}") }),
-    };
-    client
-        .post(format!("{base}/mobile/commands/{id}/complete"))
-        .bearer_auth(key)
-        .json(&body)
-        .timeout(Duration::from_secs(30))
+    completion_request(client, base, key, id, outcome)
         .send()
         .await?
         .error_for_status()?;
@@ -412,10 +488,10 @@ async fn run_turn(command: &MobileCommand, session_id: Option<&str>) -> Result<S
         "photo commands require a live computer session"
     );
     let exe = std::env::current_exe().context("locating jcode executable")?;
-    let mut cmd = tokio::process::Command::new(exe);
-    // The cloud daemon runs as `jcode --provider jcode serve` until the user
-    // brings a model login; turns must use the same provider.
-    cmd.args(inherited_provider_args(std::env::args()));
+    let mut cmd = jcode_env::tokio_command(exe);
+    // Inference belongs to the shared runtime even when the service itself is
+    // a legacy local daemon. Gateway/auth failures must fail the command.
+    cmd.args(cloud_turn_args(std::env::args()));
     if matches!(command.kind.as_str(), "message" | "transfer") {
         let id = session_id.context("continuation without session")?;
         cmd.arg("--resume").arg(id);
@@ -571,6 +647,60 @@ pub fn spawn_cloud_runner() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claim_request_preserves_legacy_bytes_after_hostname_release() {
+        let client = reqwest::Client::new();
+        for machine in ["", "laptop", "quoted\"\\\n雪"] {
+            let source = machine.to_owned();
+            let expected = serde_json::to_vec(&serde_json::json!({ "machine": source })).unwrap();
+            let builder =
+                claim_request(&client, "https://example.invalid/v1", "dummy-key", &source);
+            drop(source);
+            let request = builder.build().unwrap();
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(request.url().path(), "/v1/mobile/commands/claim");
+            assert_eq!(request.headers()["authorization"], "Bearer dummy-key");
+            assert_eq!(request.headers()["content-type"], "application/json");
+            assert_eq!(request.timeout(), Some(&Duration::from_secs(30)));
+            assert_eq!(request.body().unwrap().as_bytes().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn completion_request_preserves_legacy_wire_contract() {
+        let client = reqwest::Client::new();
+        for outcome in [
+            Ok(String::new()),
+            Ok("session \"quoted\"\\\n雪".to_owned()),
+            Err(anyhow::anyhow!("root \"quoted\"\\\n雪").context("outer context")),
+        ] {
+            let legacy = match &outcome {
+                Ok(session) => serde_json::json!({ "status": "done", "session_id": session }),
+                Err(err) => serde_json::json!({ "status": "failed", "error": format!("{err:#}") }),
+            };
+            let expected = serde_json::to_vec(&legacy).unwrap();
+            let request = completion_request(
+                &client,
+                "https://example.invalid/v1",
+                "dummy-key",
+                "command-123",
+                &outcome,
+            )
+            .build()
+            .unwrap();
+            drop(outcome);
+            assert_eq!(request.method(), reqwest::Method::POST);
+            assert_eq!(
+                request.url().as_str(),
+                "https://example.invalid/v1/mobile/commands/command-123/complete"
+            );
+            assert_eq!(request.headers()["authorization"], "Bearer dummy-key");
+            assert_eq!(request.headers()["content-type"], "application/json");
+            assert_eq!(request.timeout(), Some(&Duration::from_secs(30)));
+            assert_eq!(request.body().unwrap().as_bytes().unwrap(), expected);
+        }
+    }
 
     #[test]
     fn photo_wire_contract_validates_types_base64_and_total_budget() {
@@ -891,6 +1021,49 @@ mod tests {
         );
         assert_eq!(session_id_from_ndjson_line("not json"), None);
         assert_eq!(session_id_from_ndjson_line(r#"{"type":"text"}"#), None);
+    }
+
+    #[test]
+    fn cloud_turns_force_serverless_and_translate_bootstrap_provider() {
+        for args in [
+            vec!["jcode", "--provider", "jcode", "--no-serverless", "serve"],
+            vec!["jcode", "-p", "jcode", "--socket", "/tmp/local", "serve"],
+        ] {
+            let routed = cloud_turn_args(args.into_iter().map(String::from));
+            assert_eq!(routed[0], "--serverless");
+            assert_eq!(routed[2], "auto");
+            assert!(
+                !routed
+                    .iter()
+                    .any(|arg| arg == "--no-serverless" || arg == "--socket")
+            );
+        }
+        assert_eq!(
+            cloud_turn_args(["jcode", "--provider=jcode", "--model=x", "serve"].map(String::from)),
+            vec!["--serverless", "--provider=auto", "--model=x"]
+        );
+    }
+
+    #[test]
+    fn cloud_turns_keep_explicit_byok_provider_and_model() {
+        assert_eq!(
+            cloud_turn_args(
+                [
+                    "jcode",
+                    "--provider",
+                    "openai",
+                    "-m",
+                    "future-model",
+                    "serve"
+                ]
+                .map(String::from)
+            ),
+            vec!["--serverless", "--provider", "openai", "-m", "future-model"]
+        );
+        assert_eq!(
+            cloud_turn_args(["jcode", "serve"].map(String::from)),
+            vec!["--serverless"]
+        );
     }
 
     #[test]

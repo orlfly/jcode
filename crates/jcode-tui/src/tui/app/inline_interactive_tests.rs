@@ -251,6 +251,27 @@ fn model_picker_fuzzy_filter_prefers_previously_selected_route() {
 }
 
 #[test]
+fn model_picker_literal_multi_word_match_outranks_heavily_used_loose_match() {
+    let mut picker = InlineInteractiveState {
+        kind: PickerKind::Model,
+        filtered: vec![0, 1, 2],
+        entries: vec![
+            picker_entry("gemini-2.5-pro", "OpenRouter", 5000),
+            picker_entry("gpt-5.4", "OpenAI", 9000),
+            picker_entry("gemini-3-neon", "Google", 0),
+        ],
+        selected: 0,
+        column: 0,
+        filter: "gemini neon".to_string(),
+        preview: false,
+    };
+
+    App::apply_inline_interactive_filter(&mut picker);
+
+    assert_eq!(picker.filtered.first(), Some(&2));
+}
+
+#[test]
 fn model_picker_fuzzy_filter_tolerates_common_typos() {
     let mut picker = InlineInteractiveState {
         kind: PickerKind::Model,
@@ -639,6 +660,12 @@ fn remote_model_catalog_cache_rejects_forged_or_oversized_routes() {
         )],
     );
     assert!(remote_model_catalog_snapshot_is_safe(&safe_snapshot));
+
+    let mut acp = safe_snapshot.clone();
+    acp.model_routes[0] = model_route("gemini-future", "Antigravity", "acp");
+    assert!(remote_model_catalog_snapshot_is_safe(&acp));
+    acp.model_routes[0].provider = "Unknown".into();
+    assert!(!remote_model_catalog_snapshot_is_safe(&acp));
 
     let mut forged = safe_snapshot.clone();
     forged.model_routes[0].api_method = "shell:steal-credentials".to_string();

@@ -1,6 +1,18 @@
 use super::*;
 use crate::replay::{TimelineEvent, TimelineEventKind};
 
+#[tokio::test]
+async fn expanded_export_is_explicit_and_does_not_modify_saved_tasks() {
+    let session =
+        crate::session::Session::create_with_id("offline_expanded_plan".into(), None, None);
+    let app = App::new_for_replay_silent(session);
+    assert!(!app.pinned_todos_expanded);
+    let app = app.with_expanded_replay_todos();
+    assert!(app.pinned_todos_expanded);
+    assert!(app.pinned_todos_payload.is_none());
+    assert!(app.is_replay);
+}
+
 fn todo(name: &str) -> Value {
     json!({"id":"historical", "content":name, "status":"in_progress", "priority":"high"})
 }
@@ -137,7 +149,7 @@ async fn replay_has_no_live_startup_widgets_or_todo_completion_actions() {
 #[test]
 fn historical_frames_use_production_draw_and_never_current_todo_files() {
     const CHILD: &str = "JCODE_TEST_HISTORICAL_EXPORT_CHILD";
-    if std::env::var_os(CHILD).is_none() {
+    if jcode_env::var_os(CHILD).is_none() {
         let home = tempfile::tempdir().unwrap();
         std::fs::write(
             home.path().join("config.toml"),
@@ -145,7 +157,7 @@ fn historical_frames_use_production_draw_and_never_current_todo_files() {
         )
         .unwrap();
         let name = std::thread::current().name().unwrap().to_owned();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = jcode_env::command(std::env::current_exe().unwrap())
             .args(["--exact", &name, "--nocapture"])
             .env(CHILD, "1")
             .env("JCODE_HOME", home.path())

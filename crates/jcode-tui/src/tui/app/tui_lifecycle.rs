@@ -1,111 +1,21 @@
+#[path = "tui_lifecycle_startup_history.rs"]
+mod startup_history;
+
 #[path = "tui_lifecycle_keybindings.rs"]
 mod keybindings;
 #[path = "tui_lifecycle_reload_input.rs"]
 mod reload_input;
 
 use super::state_ui::RestoredReloadInput;
+#[path = "tui_lifecycle_remote_startup.rs"]
+mod remote_startup;
+
 use super::*;
 use crate::tui::{backend, keybind};
 
 #[cfg(test)]
-mod terminal_retry_tests {
-    use super::*;
-
-    #[test]
-    fn recovered_images_keep_stable_markers_with_existing_attachments() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let old = ("image/png".to_string(), "old-image".to_string());
-        let newer = ("image/png".to_string(), "newer-image".to_string());
-        for has_newer_draft in [true, false] {
-            let mut app = super::super::tests::create_test_app();
-            app.pending_images = vec![newer.clone(), old.clone()];
-            if has_newer_draft {
-                app.input = "New draft [image 1]".to_string();
-            }
-            let payload = super::super::FallbackResendPayload {
-                content: "Old [image 1] and [image 2]".to_string(),
-                images: vec![old.clone(), newer.clone()],
-                is_system: false,
-                system_reminder: None,
-                auto_retry: true,
-                retry_attempts: 1,
-                raw_input: None,
-            };
-            app.restore_failover_payload(payload.clone());
-            app.sync_model_picker_preview_from_input();
-            let expected = if has_newer_draft {
-                "New draft [image 1] [image 2]"
-            } else {
-                "Old [image 2] and [image 1]"
-            };
-            assert_eq!(app.input, expected);
-            assert_eq!(app.pending_images, vec![newer.clone(), old.clone()]);
-            app.restore_failover_payload(payload);
-            app.sync_model_picker_preview_from_input();
-            assert_eq!(app.input, expected, "repeated restoration is idempotent");
-            assert_eq!(app.pending_images, vec![newer.clone(), old.clone()]);
-        }
-    }
-
-    #[test]
-    fn terminal_remote_retry_stops_preserve_user_attachments() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _guard = rt.enter();
-        for stop in ["budget", "pause", "credential"] {
-            let mut app = super::super::tests::create_test_app();
-            let image = ("image/png".to_string(), "original-image".to_string());
-            app.last_submitted_input = Some("Inspect this screenshot".to_string());
-            app.rate_limit_pending_message = Some(PendingRemoteMessage {
-                content: "Expanded screenshot instructions".to_string(),
-                images: vec![image.clone()],
-                is_system: false,
-                system_reminder: None,
-                auto_retry: true,
-                retry_attempts: App::AUTO_RETRY_MAX_ATTEMPTS,
-                retry_at: Some(Instant::now()),
-            });
-            app.rate_limit_reset = Some(Instant::now());
-            match stop {
-                "budget" => assert!(!app.schedule_pending_remote_retry("interrupted")),
-                "pause" => app.pause_exhausted_auto_resume("Paused".to_string(), "Paused"),
-                "credential" => app.trip_credential_failure_breaker("401 unauthorized"),
-                _ => unreachable!(),
-            }
-            assert_eq!(app.input, "Inspect this screenshot [image 1]", "{stop}");
-            assert_eq!(app.pending_images, vec![image], "{stop}");
-            assert!(app.rate_limit_pending_message.is_none(), "{stop}");
-            assert!(app.rate_limit_reset.is_none(), "{stop}");
-        }
-    }
-
-    #[test]
-    fn terminal_remote_retry_preserves_draft_and_deduplicates_images() {
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let _guard = rt.enter();
-        let mut app = super::super::tests::create_test_app();
-        let image = ("image/png".to_string(), "original-image".to_string());
-        app.input = "Keep my new draft [image 1]".to_string();
-        app.last_submitted_input = Some("Failed prompt".to_string());
-        app.pending_images.push(image.clone());
-        app.rate_limit_pending_message = Some(PendingRemoteMessage {
-            content: "Expanded failed prompt".to_string(),
-            images: vec![image.clone()],
-            is_system: false,
-            system_reminder: None,
-            auto_retry: true,
-            retry_attempts: App::AUTO_RETRY_MAX_ATTEMPTS,
-            retry_at: None,
-        });
-        app.pause_exhausted_auto_resume("Paused".to_string(), "Paused");
-        assert_eq!(app.input, "Keep my new draft [image 1]");
-        assert_eq!(app.pending_images, vec![image]);
-        assert!(app.display_messages().iter().any(|message| {
-            message.content.contains("Failed prompt")
-                && message.content.contains("draft text is preserved")
-        }));
-    }
-}
+#[path = "tui_lifecycle_terminal_retry_tests.rs"]
+mod terminal_retry_tests;
 
 impl App {
     pub(super) async fn begin_remote_send(
@@ -221,107 +131,6 @@ impl App {
             });
         }
         true
-    }
-
-    pub(super) fn schedule_pending_remote_retry_with_limit(
-        &mut self,
-        reason: &str,
-        max_attempts: u8,
-    ) -> bool {
-        let Some(pending) = self.rate_limit_pending_message.as_mut() else {
-            self.log_recovery_event(
-                crate::logging::LogLevel::Warn,
-                "RECOVERY_RETRY_SKIPPED",
-                "no_pending_turn",
-            );
-            return false;
-        };
-        if !pending.auto_retry {
-            self.log_recovery_event(
-                crate::logging::LogLevel::Info,
-                "RECOVERY_RETRY_SKIPPED",
-                "auto_retry_disabled",
-            );
-            return false;
-        }
-        let outcome = {
-            let current_attempts = pending.retry_attempts;
-            if current_attempts >= max_attempts {
-                Err(current_attempts)
-            } else {
-                pending.retry_attempts += 1;
-                let retry_attempts = pending.retry_attempts;
-                let backoff_secs = Self::AUTO_RETRY_BASE_DELAY_SECS * u64::from(retry_attempts);
-                let retry_at = Instant::now() + Duration::from_secs(backoff_secs);
-                pending.retry_at = Some(retry_at);
-                Ok((retry_attempts, backoff_secs, retry_at))
-            }
-        };
-
-        match outcome {
-            Err(current_attempts) => {
-                self.log_recovery_event(
-                    crate::logging::LogLevel::Warn,
-                    "RECOVERY_RETRY_STOPPED",
-                    "retry_budget_exhausted",
-                );
-                self.restore_terminal_remote_retry_input();
-                self.rate_limit_pending_message = None;
-                self.rate_limit_reset = None;
-                self.push_display_message(DisplayMessage::error(format!(
-                    "{} Auto-retry limit reached after {} attempt{}. Use `/poke` again to retry manually.",
-                    reason,
-                    current_attempts,
-                    if current_attempts == 1 { "" } else { "s" }
-                )));
-                false
-            }
-            Ok((retry_attempts, backoff_secs, retry_at)) => {
-                self.rate_limit_reset = Some(retry_at);
-                self.log_recovery_event(
-                    crate::logging::LogLevel::Info,
-                    "RECOVERY_RETRY_ARMED",
-                    "transient_failure",
-                );
-                let content = format!(
-                    "⚡ Connection lost - retrying (attempt {}/{}, in {}s) - {}",
-                    retry_attempts,
-                    max_attempts,
-                    backoff_secs,
-                    reason
-                        .trim()
-                        .trim_start_matches("⚡ ")
-                        .trim_start_matches("Connection lost")
-                        .trim_start_matches('(')
-                        .trim_end_matches('.')
-                        .trim()
-                );
-                if let Some(idx) = self.display_messages.iter().rposition(|message| {
-                    message.role == "system"
-                        && (message.title.as_deref() == Some("Connection")
-                            || message
-                                .content
-                                .starts_with("⚡ Server reload in progress - waiting for handoff")
-                            || message.content.starts_with("⚡ Connection lost"))
-                }) {
-                    self.replace_display_message_title_and_content(
-                        idx,
-                        Some("Connection".to_string()),
-                        content,
-                    );
-                } else {
-                    self.push_display_message(DisplayMessage {
-                        role: "system".to_string(),
-                        content,
-                        tool_calls: Vec::new(),
-                        duration_secs: None,
-                        title: Some("Connection".to_string()),
-                        tool_data: None,
-                    });
-                }
-                true
-            }
-        }
     }
 
     pub(super) fn clear_pending_remote_retry(&mut self) {
@@ -471,6 +280,11 @@ impl App {
             false,
         );
 
+        let initial_last_response_at = session
+            .messages
+            .iter()
+            .any(|m| m.role == crate::message::Role::Assistant)
+            .then(|| std::time::SystemTime::from(session.updated_at));
         let mut app = Self {
             provider,
             registry,
@@ -505,6 +319,7 @@ impl App {
             power_inhibitor: crate::power_inhibit::PowerInhibitor::new(),
             should_quit: false,
             queued_messages: Vec::new(),
+            queued_images: Vec::new(),
             queued_commands: Vec::new(),
             hidden_queued_system_messages: Vec::new(),
             upstream_provider: None,
@@ -518,6 +333,7 @@ impl App {
             context_info: crate::prompt::ContextInfo::default(),
             context_revision: 0,
             last_stream_activity: None,
+            last_response_at: initial_last_response_at,
             last_user_interaction: None,
             stream_message_ended: false,
             deferred_stream_done_id: None,
@@ -641,6 +457,7 @@ impl App {
             startup_display_snapshot: None,
             advertised_history_base: None,
             model_catalog_after_history: false,
+            pending_initial_model_spec: None,
             remote_reasoning_effort: None,
             remote_service_tier: None,
             remote_available_service_tiers: None,
@@ -681,12 +498,15 @@ impl App {
             tool_output_scan_index: 0,
             remote_session_id: None,
             cloud_environment: Default::default(),
+            jarvis_speech: None,
+            jarvis_listener: Default::default(),
             remote_sessions: Vec::new(),
             remote_side_pane_images: Vec::new(),
             side_pane_images_signature_cache: std::cell::Cell::new(None),
             remote_swarm_members: Vec::new(),
             remote_swarm_members_received_at: None,
             swarm_last_message_at: std::collections::HashMap::new(),
+            file_activity_stack: None,
             swarm_plan_items: Vec::new(),
             swarm_plan_version: None,
             swarm_plan_swarm_id: None,
@@ -743,12 +563,15 @@ impl App {
             todos_view_updated_at_ms: 0,
             todos_view_rendered_hash: 0,
             remote_todos_payload: None,
+            remote_todos_cache: Default::default(),
             remote_todos_requested_at: None,
             remote_todos_pushed: false,
             todo_card_rendered_hash: 0,
             todo_completion_report: Default::default(),
             pinned_todos_payload: None,
+            pinned_plan_balance_row: None,
             justrust_status: Default::default(),
+            sync_wait_ratio: Default::default(),
             pinned_todos_rendered_hash: 0,
             pinned_todos_checked_at: None,
             pinned_todos_expanded: false,
@@ -782,6 +605,7 @@ impl App {
             pending_automatic_failover_request_id: None,
             pending_automatic_failover_started: None,
             pending_reasoning_effort: None,
+            suppress_next_reasoning_effort_message: false,
             remote_model_switch_in_flight: false,
             pending_prompt_after_model_switch: None,
             pending_prompt_before_history: None,
@@ -830,6 +654,7 @@ impl App {
             interleave_message: None,
             interleave_images: Vec::new(),
             pending_soft_interrupts: Vec::new(),
+            pending_soft_interrupt_images: Vec::new(),
             pending_soft_interrupt_requests: Vec::new(),
             sent_soft_interrupts: Vec::new(),
             soft_interrupt_recovery: None,
@@ -858,6 +683,7 @@ impl App {
             idle_hibernation: Default::default(),
             client_binary_mtime: std::env::current_exe()
                 .ok()
+                .filter(|p| !crate::build::is_dynamic_loader_path(p))
                 .and_then(|p| std::fs::metadata(&p).ok())
                 .and_then(|m| m.modified().ok()),
             rate_limit_reset: None,
@@ -865,6 +691,7 @@ impl App {
             consecutive_credential_failures: 0,
             last_stream_error: None,
             last_submitted_input: None,
+            restored_failed_input: None,
             reload_info: Vec::new(),
             debug_trace: DebugTrace::new(),
             streaming_md_renderer: RefCell::new(IncrementalMarkdownRenderer::new(None)),
@@ -989,6 +816,11 @@ impl App {
             false,
         );
 
+        let initial_last_response_at = session
+            .messages
+            .iter()
+            .any(|m| m.role == crate::message::Role::Assistant)
+            .then(|| std::time::SystemTime::from(session.updated_at));
         let mut app = Self {
             provider,
             registry,
@@ -1023,6 +855,7 @@ impl App {
             power_inhibitor: crate::power_inhibit::PowerInhibitor::new(),
             should_quit: false,
             queued_messages: Vec::new(),
+            queued_images: Vec::new(),
             queued_commands: Vec::new(),
             hidden_queued_system_messages: Vec::new(),
             upstream_provider: None,
@@ -1036,6 +869,7 @@ impl App {
             context_info,
             context_revision: 0,
             last_stream_activity: None,
+            last_response_at: initial_last_response_at,
             last_user_interaction: None,
             stream_message_ended: false,
             deferred_stream_done_id: None,
@@ -1159,6 +993,7 @@ impl App {
             startup_display_snapshot: None,
             advertised_history_base: None,
             model_catalog_after_history: false,
+            pending_initial_model_spec: None,
             remote_reasoning_effort: None,
             remote_service_tier: None,
             remote_available_service_tiers: None,
@@ -1199,12 +1034,15 @@ impl App {
             tool_output_scan_index: 0,
             remote_session_id: None,
             cloud_environment: Default::default(),
+            jarvis_speech: None,
+            jarvis_listener: Default::default(),
             remote_sessions: Vec::new(),
             remote_side_pane_images: Vec::new(),
             side_pane_images_signature_cache: std::cell::Cell::new(None),
             remote_swarm_members: Vec::new(),
             remote_swarm_members_received_at: None,
             swarm_last_message_at: std::collections::HashMap::new(),
+            file_activity_stack: None,
             swarm_plan_items: Vec::new(),
             swarm_plan_version: None,
             swarm_plan_swarm_id: None,
@@ -1261,12 +1099,15 @@ impl App {
             todos_view_updated_at_ms: 0,
             todos_view_rendered_hash: 0,
             remote_todos_payload: None,
+            remote_todos_cache: Default::default(),
             remote_todos_requested_at: None,
             remote_todos_pushed: false,
             todo_card_rendered_hash: 0,
             todo_completion_report: Default::default(),
             pinned_todos_payload: None,
+            pinned_plan_balance_row: None,
             justrust_status: Default::default(),
+            sync_wait_ratio: Default::default(),
             pinned_todos_rendered_hash: 0,
             pinned_todos_checked_at: None,
             pinned_todos_expanded: false,
@@ -1300,6 +1141,7 @@ impl App {
             pending_automatic_failover_request_id: None,
             pending_automatic_failover_started: None,
             pending_reasoning_effort: None,
+            suppress_next_reasoning_effort_message: false,
             remote_model_switch_in_flight: false,
             pending_prompt_after_model_switch: None,
             pending_prompt_before_history: None,
@@ -1348,6 +1190,7 @@ impl App {
             interleave_message: None,
             interleave_images: Vec::new(),
             pending_soft_interrupts: Vec::new(),
+            pending_soft_interrupt_images: Vec::new(),
             pending_soft_interrupt_requests: Vec::new(),
             sent_soft_interrupts: Vec::new(),
             soft_interrupt_recovery: None,
@@ -1376,6 +1219,7 @@ impl App {
             idle_hibernation: Default::default(),
             client_binary_mtime: std::env::current_exe()
                 .ok()
+                .filter(|p| !crate::build::is_dynamic_loader_path(p))
                 .and_then(|p| std::fs::metadata(&p).ok())
                 .and_then(|m| m.modified().ok()),
             rate_limit_reset: None,
@@ -1383,6 +1227,7 @@ impl App {
             consecutive_credential_failures: 0,
             last_stream_error: None,
             last_submitted_input: None,
+            restored_failed_input: None,
             reload_info: Vec::new(),
             debug_trace: DebugTrace::new(),
             streaming_md_renderer: RefCell::new(IncrementalMarkdownRenderer::new(None)),
@@ -1580,245 +1425,9 @@ impl App {
         }
     }
 
-    fn restore_remote_startup_history(&mut self, session_id: &str) {
-        let load_start = Instant::now();
-        let Ok(mut session) = Session::load_for_remote_startup(session_id) else {
-            return;
-        };
-
-        let render_start = Instant::now();
-        // Narrow scope so render intermediates (rendered messages, display
-        // message buffers) drop before we strip and retain the session.
-        {
-            let (rendered_messages, rendered_images) =
-                crate::session::render_messages_and_images(&session);
-            let display_messages =
-                jcode_tui_messages::display_messages_from_rendered_messages(rendered_messages);
-            self.replace_display_messages(display_messages);
-            self.remote_side_pane_images = rendered_images;
-            self.invalidate_side_pane_images_signature();
-        }
-        let render_ms = render_start.elapsed().as_millis();
-
-        let image_ms = 0;
-        self.set_side_panel_snapshot(
-            crate::side_panel::snapshot_for_session(session_id).unwrap_or_default(),
-        );
-        if self.remote_session_id.as_deref() != Some(session_id) {
-            self.remote_available_service_tiers = None;
-        }
-        self.remote_session_id = Some(session_id.to_string());
-        session.strip_transcript_for_remote_client();
-        // Strip clears transcript vectors but keeps capacity; free buffers.
-        session.messages.shrink_to_fit();
-        session.env_snapshots.shrink_to_fit();
-        session.memory_injections.shrink_to_fit();
-        session.replay_events.shrink_to_fit();
-        self.session = session;
-        // The full deserialized transcript (raw file + Session structs) was a
-        // large transient; return the freed arena pages to the OS now instead
-        // of waiting for the post-connect client_history_loaded release.
-        crate::process_memory::release_retained_heap("remote_startup_history_stripped");
-        self.autoreview_enabled = self
-            .session
-            .autoreview_enabled
-            .unwrap_or(crate::config::config().autoreview.enabled);
-        self.autojudge_enabled = self
-            .session
-            .autojudge_enabled
-            .unwrap_or(crate::config::config().autojudge.enabled);
-        if let Some(model) = self.session.model.clone() {
-            self.update_context_limit_for_model(&model, None);
-        }
-        self.follow_chat_bottom();
-        crate::logging::info(&format!(
-            "Remote startup fast restore: session={}, display_messages={}, images={}, load={}ms, render={}ms, images_render={}ms, total={}ms",
-            session_id,
-            self.display_messages.len(),
-            self.remote_side_pane_images.len(),
-            load_start
-                .elapsed()
-                .as_millis()
-                .saturating_sub(render_ms + image_ms),
-            render_ms,
-            image_ms,
-            load_start.elapsed().as_millis()
-        ));
-    }
-
     /// Create an App instance for remote mode (connecting to server)
     pub fn new_for_remote(resume_session: Option<String>) -> Self {
         Self::new_for_remote_with_options(resume_session, false)
-    }
-
-    pub fn new_for_remote_with_options(resume_session: Option<String>, fresh_spawn: bool) -> Self {
-        let new_start = Instant::now();
-        let mut lap = Instant::now();
-        let mut laps: Vec<(&'static str, u128)> = Vec::new();
-        let mut mark = |name: &'static str, laps: &mut Vec<(&'static str, u128)>| {
-            laps.push((name, lap.elapsed().as_millis()));
-            lap = Instant::now();
-        };
-        // Kick the background git probe first so its ~20ms of subprocess work
-        // overlaps with the rest of client setup. `run_remote` gives it a short
-        // bounded wait before the first paint.
-        let _ = super::helpers::gather_git_info();
-        mark("git_kick", &mut laps);
-        let provider: Arc<dyn Provider> =
-            Arc::new(InertRuntimeProvider::new(AppRuntimeMode::RemoteClient));
-        let registry = Registry::empty();
-        let session = resume_session
-            .as_ref()
-            .filter(|_| !crate::tui::is_ssh_remote())
-            .and_then(|session_id| Session::load_startup_stub(session_id).ok())
-            .unwrap_or_else(|| Session::create(None, None));
-        mark("stub", &mut laps);
-        let mut app = Self::new_minimal_with_session(provider, registry, session);
-        mark("minimal", &mut laps);
-        app.is_remote = true;
-        app.runtime_mode = AppRuntimeMode::RemoteClient;
-        app.remote_startup_phase = Some(super::RemoteStartupPhase::Connecting);
-        app.remote_startup_phase_started = Some(Instant::now());
-
-        let handoff_preview_session = std::env::var("JCODE_CLOUD_HANDOFF_PREVIEW_SESSION").ok();
-        crate::env::remove_var("JCODE_CLOUD_HANDOFF_PREVIEW_SESSION");
-        if let Some(host) = crate::tui::ssh_remote_host() {
-            // An explicit /cloud handoff has a known local source transcript.
-            // Render it before the first paint, while still waiting for authoritative
-            // server History. Never infer this from a remote session ID alone.
-            if let Some(session_id) = resume_session.as_deref()
-                && handoff_preview_session.as_deref() == Some(session_id)
-            {
-                app.restore_remote_startup_history(session_id);
-                app.remote_provider_model = app.session.model.clone();
-            }
-            // The server supplies history, credentials, models and project state.
-            // Local reload files can belong to an unrelated session with the same id.
-            app.onboarding_startup_checked = true;
-            app.auto_server_reload = false;
-            app.session.working_dir = None;
-            app.resume_session_id = resume_session;
-            app.set_status_notice(format!("SSH: {host} (remote server)"));
-            // `/cloud` hands a mid-task session over and asks the new runtime
-            // to keep going without the user retyping anything. One-shot.
-            if let Ok(message) = std::env::var("JCODE_CLOUD_CONTINUE_MESSAGE") {
-                crate::env::remove_var("JCODE_CLOUD_CONTINUE_MESSAGE");
-                if !message.trim().is_empty() {
-                    app.hidden_queued_system_messages.push(message);
-                    app.set_status_notice(format!("Continuing on {host}"));
-                }
-            }
-            return app;
-        }
-
-        // Minimal local clients start with empty skill registries. Load global
-        // metadata once so autocomplete works before the first History event.
-        // SSH clients above must use only the remote server's skill metadata.
-        app.refresh_skills_snapshot();
-        mark("skills", &mut laps);
-
-        let reload_fast_start = std::env::var("JCODE_RELOAD_FAST_START")
-            .map(|value| value == "1" || value.eq_ignore_ascii_case("true"))
-            .unwrap_or(false);
-        // One-shot handoff flag. A later ordinary resume in the same process
-        // must retain the existing eager local-history behavior.
-        crate::env::remove_var("JCODE_RELOAD_FAST_START");
-
-        // Load session to get canary status (for "client self-dev" badge)
-        if let Some(ref session_id) = resume_session {
-            if reload_fast_start {
-                crate::logging::info(&format!(
-                    "Remote reload fast start: rendering persisted transcript for {} in background",
-                    session_id
-                ));
-                // The server can take seconds to answer History while dozens
-                // of clients reconnect after a reload. Parse and render the
-                // local copy off the UI thread and show it as soon as it is
-                // ready; server History still replaces it when it arrives.
-                let (tx, rx) = std::sync::mpsc::channel();
-                let (base_tx, base_rx) = std::sync::mpsc::channel();
-                let id = session_id.clone();
-                let spawned = std::thread::Builder::new()
-                    .name("jcode-startup-transcript".to_string())
-                    .spawn(move || {
-                        let start = Instant::now();
-                        let Ok(session) = Session::load_for_remote_startup(&id) else {
-                            return;
-                        };
-                        let (rendered, images) =
-                            crate::session::render_messages_and_images(&session);
-                        drop(session);
-                        // Same shape as server History messages, so the
-                        // server can verify this prefix and send only the
-                        // tail (delta History).
-                        let mut fingerprinter = crate::protocol::HistoryFingerprinter::default();
-                        for message in &rendered {
-                            fingerprinter.push(crate::protocol::HistoryMessageRef {
-                                role: &message.role,
-                                content: &message.content,
-                                tool_calls: &message.tool_calls,
-                                tool_data: message.tool_data.as_ref(),
-                            });
-                        }
-                        if fingerprinter.count() > 0 {
-                            let mut base = fingerprinter.base();
-                            base.images_fingerprint =
-                                Some(crate::protocol::history_images_fingerprint(&images));
-                            let _ = base_tx.send((id.clone(), base));
-                        }
-                        drop(base_tx);
-                        let display =
-                            jcode_tui_messages::display_messages_from_rendered_messages(rendered);
-                        crate::logging::info(&format!(
-                            "[TIMING] startup_transcript_background: session={}, messages={}, total={}ms",
-                            id,
-                            display.len(),
-                            start.elapsed().as_millis()
-                        ));
-                        let _ = tx.send((id, display, images));
-                    });
-                if spawned.is_ok() {
-                    app.pending_startup_transcript = Some(rx);
-                    if !crate::tui::is_ssh_remote() {
-                        app.pending_history_base = Some(base_rx);
-                    }
-                }
-                mark("transcript_spawn", &mut laps);
-            } else {
-                app.restore_remote_startup_history(session_id);
-                mark("transcript_sync", &mut laps);
-            }
-            if fresh_spawn && !reload_fast_start {
-                crate::logging::info(&format!(
-                    "Remote startup fresh-spawn path: restored persisted transcript for {} while awaiting server history",
-                    session_id
-                ));
-            }
-            let restored_input = Self::restore_input_for_reload(session_id);
-            mark("input_read", &mut laps);
-            if let Some(restored) = restored_input {
-                app.apply_restored_reload_input(restored);
-            }
-            mark("input_apply", &mut laps);
-        }
-
-        app.resume_session_id = resume_session;
-        // Paint persisted todos with the first frame, not a throttled tick after
-        // the server has finished loading the resumed conversation.
-        app.refresh_pinned_todos_now();
-        // After `resume_session_id`: the hint needs to know whether this is a
-        // new session (configured effort applies) or a resumed one.
-        app.apply_remote_header_hint();
-        mark("header_hint", &mut laps);
-        crate::logging::info(&format!(
-            "[TIMING] app_new_for_remote: total={}ms, {}",
-            new_start.elapsed().as_millis(),
-            laps.iter()
-                .map(|(name, ms)| format!("{name}={ms}ms"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        ));
-        app
     }
 
     /// Mark that a server was just spawned - run_remote will retry initial connection
@@ -1827,5 +1436,15 @@ impl App {
         self.server_spawning = true;
         self.remote_startup_phase = Some(super::RemoteStartupPhase::StartingServer);
         self.remote_startup_phase_started = Some(Instant::now());
+    }
+
+    /// Stage a CLI-requested model spec (`--provider`/`--model`) to apply once
+    /// after connecting to an already-running shared server.
+    pub fn set_initial_model_spec(&mut self, model_spec: String) {
+        self.pending_initial_model_spec = Some(model_spec);
+    }
+
+    pub(in crate::tui::app) fn take_pending_initial_model_spec(&mut self) -> Option<String> {
+        self.pending_initial_model_spec.take()
     }
 }

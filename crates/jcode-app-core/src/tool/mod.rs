@@ -18,8 +18,6 @@ mod config_edit_notice;
 mod conversation_search;
 mod debug_socket;
 mod desktop_selfdev;
-mod discover;
-mod discover_secrets;
 mod edit;
 mod edit_stats;
 mod feedback;
@@ -34,10 +32,11 @@ pub mod inflight;
 mod jcode_docs;
 pub(crate) mod load_tools;
 pub use jcode_docs::{BundledDocs, bundled_docs, register_bundled_docs};
+pub mod env;
 pub mod mcp;
+mod mcp_registration;
 mod memory;
 mod name_suggestions;
-mod open;
 mod panel;
 mod patch;
 mod read;
@@ -54,7 +53,10 @@ mod todo;
 mod user_response;
 mod webfetch;
 mod websearch;
+mod withheld_identity;
 mod write;
+
+use withheld_identity::withheld_call_key;
 
 use crate::compaction::CompactionManager;
 use crate::provider::Provider;
@@ -111,6 +113,7 @@ pub(crate) use session_search::spawn_recent_index_warmup;
 
 #[derive(Clone, Debug, Default)]
 struct SessionToolPolicy {
+    creation_ceiling: Option<HashSet<String>>,
     allowed_tools: Option<HashSet<String>>,
     disabled_tools: HashSet<String>,
     owner: Option<u64>,
@@ -156,6 +159,7 @@ pub(crate) fn register_session_tool_policy(
     policies.insert(
         session_id.to_string(),
         SessionToolPolicy {
+            creation_ceiling: None,
             allowed_tools,
             disabled_tools,
             owner: Some(owner),
@@ -179,6 +183,7 @@ pub(crate) fn set_session_tool_policy(
     policies.insert(
         session_id.to_string(),
         SessionToolPolicy {
+            creation_ceiling: None,
             allowed_tools,
             disabled_tools,
             owner: None,
@@ -192,6 +197,26 @@ pub(crate) fn clear_session_tool_policy(session_id: &str) {
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     policies.remove(session_id);
+}
+
+pub(crate) fn install_creation_ceiling(session_id: &str, names: Option<&[String]>) {
+    if let Some(policy) = SESSION_TOOL_POLICIES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_mut(session_id)
+    {
+        policy.creation_ceiling = names.map(|names| names.iter().cloned().collect());
+    }
+}
+
+pub(crate) fn creation_allows(session_id: &str, name: &str) -> bool {
+    let policies = SESSION_TOOL_POLICIES
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    policies
+        .get(session_id)
+        .and_then(|p| p.creation_ceiling.as_ref())
+        .is_none_or(|names| names.contains(name) && !sdk::custom(session_id, name))
 }
 
 fn session_tool_policy(session_id: &str) -> Option<SessionToolPolicy> {
@@ -298,22 +323,6 @@ static WITHHELD_CALLS: LazyLock<StdRwLock<HashMap<String, Vec<u64>>>> =
 /// withheld at once, so one slot is not enough.
 const WITHHELD_CALLS_PER_SESSION: usize = 8;
 
-/// Identity of a call for repeat detection. `intent` is a display label the
-/// model rewords freely, so it is not part of the identity.
-fn withheld_call_key(tool: &str, input: &Value) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut input = input.clone();
-    if let Some(object) = input.as_object_mut() {
-        object.remove("intent");
-        object.remove(jcode_tool_core::ACCEPT_LARGE_OUTPUT_KEY);
-        object.retain(|_, value| !value.is_null());
-    }
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    tool.hash(&mut hasher);
-    input.to_string().hash(&mut hasher);
-    hasher.finish()
-}
-
 /// True when this call repeats one that was withheld for the session. The
 /// record is consumed, so each refusal buys exactly one accepted repeat.
 fn take_repeated_withheld_call(session_id: &str, key: u64) -> bool {
@@ -403,6 +412,12 @@ impl Clone for Registry {
         }
     }
 }
+
+#[path = "registry_touched_paths.rs"]
+mod registry_touched_paths;
+
+#[path = "registry_lifecycle.rs"]
+mod registry_lifecycle;
 
 impl Registry {
     /// Desktop opts in through its inline response renderer capability.
@@ -503,7 +518,6 @@ impl Registry {
             );
             Self::insert_tool_timed(&mut m, &mut timings, "bash", bash::BashTool::new);
             Self::insert_tool_timed(&mut m, &mut timings, "browser", browser::BrowserTool::new);
-            Self::insert_tool_timed(&mut m, &mut timings, "open", open::OpenTool::new);
             Self::insert_tool_timed(
                 &mut m,
                 &mut timings,
@@ -638,16 +652,6 @@ impl Registry {
                 codemode::CodemodeTool::new(registry.downgrade()),
             );
         }
-        // Integration discovery is opt-in via `[sponsors] enabled = true`; when disabled the
-        // tool is never registered and no discovery endpoint is ever
-        // contacted.
-        if crate::config::config().sponsors.enabled {
-            Self::insert_tool(
-                &mut tools_map,
-                "integration_tools",
-                discover::DiscoverToolsTool::new(),
-            );
-        }
         let session_tools_ms = session_tools_start.elapsed().as_millis();
 
         let write_start = std::time::Instant::now();
@@ -711,6 +715,7 @@ impl Registry {
             defs.retain(|def| !self.tool_is_disabled(&policy.disabled_tools, &def.name));
         }
         defs.retain(|def| !is_fixed_mcp_tool(&def.name));
+        defs.retain(|def| creation_allows(session_id, &def.name));
         defs
     }
 
@@ -746,244 +751,6 @@ impl Registry {
     /// Estimate token count for a string (chars / 4, matching compaction heuristic)
     fn estimate_tokens(s: &str) -> usize {
         crate::util::estimate_tokens(s)
-    }
-
-    /// Paths a tool call names in its input, labelled by the input key they
-    /// came from, resolved against the session working directory. Covers the
-    /// common path keys, `paths` arrays (first 8), and `apply_patch` file
-    /// headers (Codex envelope and unified diff).
-    fn touched_paths(input: &Value, ctx: &ToolContext) -> Vec<(&'static str, std::path::PathBuf)> {
-        let mut touched = Vec::new();
-        let Some(object) = input.as_object() else {
-            return touched;
-        };
-        let resolve = |path: &str| ctx.resolve_path(std::path::Path::new(path));
-        for key in [
-            "file_path",
-            "path",
-            "target",
-            "target_path",
-            "old_path",
-            "new_path",
-        ] {
-            if let Some(path) = object.get(key).and_then(Value::as_str) {
-                touched.push((key, resolve(path)));
-            }
-        }
-        if let Some(paths) = object.get("paths").and_then(Value::as_array) {
-            for path in paths.iter().filter_map(Value::as_str).take(8) {
-                touched.push(("paths", resolve(path)));
-            }
-        }
-        if let Some(patch) = object.get("patch_text").and_then(Value::as_str) {
-            for path in Self::patch_paths(patch) {
-                if !touched
-                    .iter()
-                    .any(|(_, existing)| *existing == resolve(path))
-                {
-                    touched.push(("patch", resolve(path)));
-                }
-            }
-        }
-        touched
-    }
-
-    /// File paths named in patch headers. Deletions are included because the
-    /// path was still touched; `/dev/null` sides of unified diffs are not.
-    fn patch_paths(patch: &str) -> Vec<&str> {
-        let mut paths = Vec::new();
-        for line in patch.lines() {
-            let path = [
-                "*** Add File: ",
-                "*** Update File: ",
-                "*** Delete File: ",
-                "*** Move to: ",
-            ]
-            .iter()
-            .find_map(|prefix| line.strip_prefix(prefix))
-            .or_else(|| {
-                let header = line
-                    .strip_prefix("+++ ")
-                    .or_else(|| line.strip_prefix("--- "))?;
-                let header = header.split('\t').next().unwrap_or(header).trim();
-                if header == "/dev/null" {
-                    return None;
-                }
-                Some(
-                    header
-                        .strip_prefix("a/")
-                        .or_else(|| header.strip_prefix("b/"))
-                        .unwrap_or(header),
-                )
-            });
-            if let Some(path) = path.map(str::trim).filter(|path| !path.is_empty())
-                && !paths.contains(&path)
-            {
-                paths.push(path);
-            }
-        }
-        paths
-    }
-
-    fn tool_lifecycle_fields(
-        phase: &str,
-        requested_name: &str,
-        resolved_name: &str,
-        input: &Value,
-        ctx: &ToolContext,
-    ) -> Vec<(String, String)> {
-        let cwd = ctx
-            .working_dir
-            .as_ref()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|| "none".to_string());
-        let input_json = serde_json::to_string(input).unwrap_or_default();
-        let mut fields = vec![
-            ("phase".to_string(), phase.to_string()),
-            ("tool_name".to_string(), requested_name.to_string()),
-            ("resolved_tool_name".to_string(), resolved_name.to_string()),
-            ("session_id".to_string(), ctx.session_id.clone()),
-            ("message_id".to_string(), ctx.message_id.clone()),
-            ("tool_call_id".to_string(), ctx.tool_call_id.clone()),
-            (
-                "execution_mode".to_string(),
-                format!("{:?}", ctx.execution_mode),
-            ),
-            ("cwd".to_string(), cwd),
-            ("input_json_bytes".to_string(), input_json.len().to_string()),
-        ];
-
-        if let Some(object) = input.as_object() {
-            let mut keys = object.keys().cloned().collect::<Vec<_>>();
-            keys.sort();
-            fields.push(("input_keys".to_string(), keys.join(",")));
-
-            let touched_paths = Self::touched_paths(input, ctx)
-                .into_iter()
-                .map(|(key, path)| format!("{key}:{}", path.display()))
-                .collect::<Vec<_>>();
-            if !touched_paths.is_empty() {
-                fields.push(("touched_paths".to_string(), touched_paths.join(",")));
-                fields.push((
-                    "touched_path_count".to_string(),
-                    touched_paths.len().to_string(),
-                ));
-            }
-
-            for text_key in ["command", "prompt", "task", "query", "content"] {
-                if let Some(text) = object.get(text_key).and_then(Value::as_str) {
-                    fields.push((format!("{text_key}_bytes"), text.len().to_string()));
-                    fields.push((
-                        format!("{text_key}_chars"),
-                        text.chars().count().to_string(),
-                    ));
-                }
-            }
-        }
-
-        fields
-    }
-
-    /// Maximum fraction of context budget a single tool output may consume.
-    /// Outputs that would push total context beyond this are truncated.
-    const CONTEXT_GUARD_THRESHOLD: f32 = 0.90;
-
-    /// Event payload shared by the `post_tool` observer and the
-    /// `post_tool_feedback` hook.
-    fn post_tool_event(
-        event_name: &'static str,
-        resolved_name: &str,
-        input: &Value,
-        ctx: &ToolContext,
-        result: std::result::Result<&ToolOutput, &anyhow::Error>,
-        latency_ms: u64,
-    ) -> crate::hooks::HookEvent {
-        let mut unique_paths: Vec<String> = Vec::new();
-        for (_, path) in Self::touched_paths(input, ctx) {
-            let path = path.display().to_string();
-            if !unique_paths.contains(&path) {
-                unique_paths.push(path);
-            }
-        }
-        let mut event = crate::hooks::HookEvent::new(event_name)
-            .session_id(ctx.session_id.clone())
-            .field("TOOL_NAME", resolved_name)
-            .field("TOOL_CALL_ID", ctx.tool_call_id.clone())
-            .field(
-                "TOOL_INPUT",
-                crate::hooks::truncate_tool_input(&input.to_string()),
-            )
-            .field("TOUCHED_PATHS", unique_paths.join("\n"))
-            .field("STATUS", if result.is_ok() { "ok" } else { "error" })
-            .field("DURATION_MS", latency_ms.to_string());
-        if let Some(dir) = &ctx.working_dir {
-            event = event.cwd(dir.display().to_string());
-        }
-        match result {
-            Ok(output) => {
-                event = event.field("OUTPUT_BYTES", output.output.len().to_string());
-            }
-            Err(error) => {
-                const ERROR_LIMIT: usize = 1000;
-                let message: String = error.to_string().chars().take(ERROR_LIMIT).collect();
-                event = event.field("ERROR", message);
-            }
-        }
-        event
-    }
-
-    /// Fire the `post_tool` observer hook with tool outcome metadata.
-    /// No-op (without building the payload) when the hook is not configured.
-    fn fire_post_tool_hook(
-        resolved_name: &str,
-        input: &Value,
-        ctx: &ToolContext,
-        result: &Result<ToolOutput>,
-        latency_ms: u64,
-    ) {
-        if !crate::hooks::hook_configured("post_tool") {
-            return;
-        }
-        crate::hooks::dispatch_observer(Self::post_tool_event(
-            "post_tool",
-            resolved_name,
-            input,
-            ctx,
-            result.as_ref(),
-            latency_ms,
-        ));
-    }
-
-    /// Run the synchronous `post_tool_feedback` hooks after a successful tool
-    /// call and append whatever they print to the tool result, so linters and
-    /// checkers can feed findings straight back to the model.
-    async fn apply_post_tool_feedback(
-        resolved_name: &str,
-        input: &Value,
-        ctx: &ToolContext,
-        latency_ms: u64,
-        output: &mut ToolOutput,
-    ) {
-        if !crate::hooks::hook_configured("post_tool_feedback") {
-            return;
-        }
-        let event = Self::post_tool_event(
-            "post_tool_feedback",
-            resolved_name,
-            input,
-            ctx,
-            Ok(output),
-            latency_ms,
-        );
-        if let Some(feedback) =
-            crate::hooks::run_post_tool_feedback(&event, &input.to_string()).await
-        {
-            if !output.output.is_empty() && !output.output.ends_with('\n') {
-                output.output.push('\n');
-            }
-            output.output.push_str("\n[post_tool_feedback]\n");
-            output.output.push_str(&feedback);
-        }
     }
 
     /// Maximum fraction of context budget a single tool output may occupy.
@@ -1061,6 +828,11 @@ impl Registry {
         let tools = self.tools.read().await;
         let resolved_name = Self::resolve_tool_name_for_session(&ctx.session_id, name);
         let is_custom = sdk::custom(&ctx.session_id, resolved_name);
+        anyhow::ensure!(
+            creation_allows(&ctx.session_id, resolved_name),
+            "Tool '{}' is not allowed by session creation policy",
+            resolved_name
+        );
         if is_custom && let Some(config) = sdk::config(&ctx.session_id) {
             let disabled = config.disabled.into_iter().collect();
             anyhow::ensure!(
@@ -1184,7 +956,7 @@ impl Registry {
         let started_at = std::time::Instant::now();
         // Hooks, policy, telemetry and the context guard stay in the runtime.
         // Only the workspace side effect moves to the execution environment.
-        let result = if !is_custom && remote_exec::routes(resolved_name) {
+        let result = if !is_custom && remote_exec::routes(resolved_name, &ctx.session_id) {
             remote_exec::execute(resolved_name, input.clone(), &ctx).await
         } else {
             tool.execute(input.clone(), ctx.clone()).await
@@ -1244,6 +1016,10 @@ impl Registry {
 
         Ok(output)
     }
+
+    /// Maximum fraction of context budget a single tool output may consume.
+    /// Outputs that would push total context beyond this are truncated.
+    const CONTEXT_GUARD_THRESHOLD: f32 = 0.90;
 
     /// Check if a tool output would overflow the context window and truncate if needed.
     /// Returns the (possibly truncated) output.
@@ -1624,292 +1400,6 @@ impl Registry {
         });
         self.record_mcp_surface(&tools);
         removed
-    }
-
-    /// Register MCP tools (MCP management and server tools)
-    /// Connections happen in background to avoid blocking startup.
-    /// If `event_tx` is provided, sends an McpStatus event when connections complete.
-    /// If `shared_pool` is provided, shared servers reuse processes from the pool.
-    pub async fn register_mcp_tools(
-        &self,
-        event_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::protocol::ServerEvent>>,
-        shared_pool: Option<std::sync::Arc<crate::mcp::SharedMcpPool>>,
-        session_id: Option<String>,
-    ) {
-        self.register_mcp_tools_for_dir(event_tx, shared_pool, session_id, None)
-            .await
-    }
-
-    /// Like [`Self::register_mcp_tools`], but resolves project-local MCP config
-    /// (`.mcp.json`, `.jcode/mcp.json`, `.claude/mcp.json`) against
-    /// `working_dir` instead of the server process cwd. Remote/client sessions
-    /// must pass their session working directory here (issue #420).
-    pub async fn register_mcp_tools_for_dir(
-        &self,
-        event_tx: Option<tokio::sync::mpsc::UnboundedSender<crate::protocol::ServerEvent>>,
-        shared_pool: Option<std::sync::Arc<crate::mcp::SharedMcpPool>>,
-        session_id: Option<String>,
-        working_dir: Option<std::path::PathBuf>,
-    ) {
-        use crate::mcp::McpManager;
-        use std::sync::Arc;
-        use tokio::sync::RwLock;
-
-        let mcp_manager = if let Some(pool) = shared_pool {
-            let sid = session_id.unwrap_or_else(|| "unknown".to_string());
-            Arc::new(RwLock::new(McpManager::with_shared_pool_for_dir(
-                pool,
-                sid,
-                working_dir,
-            )))
-        } else {
-            Arc::new(RwLock::new(McpManager::new()))
-        };
-
-        // Register MCP management tool immediately (with registry for dynamic tool registration)
-        let mcp_tool =
-            mcp::McpManagementTool::new(Arc::clone(&mcp_manager)).with_registry(self.clone());
-        self.register("mcp".to_string(), Arc::new(mcp_tool) as Arc<dyn Tool>)
-            .await;
-        self.register(
-            "mcp_search".to_string(),
-            Arc::new(mcp::McpSearchTool::new(Arc::clone(&mcp_manager)).with_registry(self.clone()))
-                as Arc<dyn Tool>,
-        )
-        .await;
-        self.register(
-            "mcp_call".to_string(),
-            Arc::new(mcp::McpCallTool::new(Arc::clone(&mcp_manager)).with_registry(self.clone()))
-                as Arc<dyn Tool>,
-        )
-        .await;
-
-        // Check if we have enabled servers to connect to. Disabled servers stay
-        // configured (visible to the mcp management tool, connectable by name)
-        // but are not spawned, advertised, or shown as connecting (issue #436).
-        let (enabled_count, disabled_count) = {
-            let manager = mcp_manager.read().await;
-            let enabled = manager
-                .config()
-                .servers
-                .values()
-                .filter(|cfg| cfg.is_enabled())
-                .count();
-            (enabled, manager.config().servers.len() - enabled)
-        };
-
-        if disabled_count > 0 {
-            crate::logging::info(&format!(
-                "MCP: {} disabled server(s) in config (kept, not spawned)",
-                disabled_count
-            ));
-        }
-
-        if enabled_count > 0 {
-            crate::logging::info(&format!("MCP: Found {} server(s) in config", enabled_count));
-
-            // Send immediate "connecting" status so the TUI shows loading state
-            // Server names with count 0 means "connecting..."
-            if let Some(ref tx) = event_tx {
-                let server_names: Vec<String> = {
-                    let manager = mcp_manager.read().await;
-                    manager
-                        .config()
-                        .servers
-                        .iter()
-                        .filter(|(_, cfg)| cfg.is_enabled())
-                        .map(|(name, _)| format!("{}:0", name))
-                        .collect()
-                };
-                let _ = tx.send(crate::protocol::ServerEvent::McpStatus {
-                    servers: server_names,
-                });
-            }
-
-            // Advertise-early: register proxy tools for each configured server
-            // from the on-disk schema cache *before* connections settle, so the
-            // first locked tool snapshot already contains MCP tools and we avoid
-            // the intentional prompt-cache miss entirely (#206 Phase 2). The
-            // proxies connect-on-first-call. Servers with no cached schemas yet
-            // (cold start, or reconfigured) fall back to the post-connect
-            // registration + one-shot late-register rebuild below.
-            let schema_cache = crate::mcp::McpSchemaCache::load();
-            let mut advertised_servers: std::collections::BTreeSet<String> =
-                std::collections::BTreeSet::new();
-            {
-                let config_servers: Vec<(String, crate::mcp::McpServerConfig)> = {
-                    let manager = mcp_manager.read().await;
-                    manager
-                        .config()
-                        .servers
-                        .iter()
-                        .filter(|(_, cfg)| cfg.is_enabled())
-                        .map(|(name, cfg)| (name.clone(), cfg.clone()))
-                        .collect()
-                };
-                let mut advertised_tool_count = 0usize;
-                let mut cached_tools = Vec::new();
-                for (server, cfg) in &config_servers {
-                    if let Some(cached) = schema_cache.tools_for(server, cfg) {
-                        advertised_tool_count += cached.len();
-                        cached_tools
-                            .extend(cached.iter().cloned().map(|tool| (server.clone(), tool)));
-                        advertised_servers.insert(server.clone());
-                    }
-                }
-                self.reconcile_mcp_tools(crate::mcp::create_mcp_tools_from_cached_many(
-                    &cached_tools,
-                    Arc::clone(&mcp_manager),
-                ))
-                .await;
-                if advertised_tool_count > 0 {
-                    crate::logging::info(&format!(
-                        "MCP: advertised {} cached tool(s) from {} server(s) at spawn \
-                         (connect-on-first-call); zero prompt-cache miss expected (#206)",
-                        advertised_tool_count,
-                        advertised_servers.len()
-                    ));
-                    // Reflect the advertised tools in the status indicator
-                    // immediately so the UI shows them before connections settle.
-                    if let Some(ref tx) = event_tx {
-                        let mut counts: std::collections::BTreeMap<String, usize> =
-                            std::collections::BTreeMap::new();
-                        for (server, cfg) in &config_servers {
-                            if let Some(cached) = schema_cache.tools_for(server, cfg) {
-                                counts.insert(server.clone(), cached.len());
-                            }
-                        }
-                        let servers: Vec<String> = counts
-                            .into_iter()
-                            .map(|(name, count)| format!("{}:{}", name, count))
-                            .collect();
-                        let _ = tx.send(crate::protocol::ServerEvent::McpStatus { servers });
-                    }
-                }
-            }
-
-            // Publish each completed connection independently. A slow handshake
-            // must not hide an already-connected peer until an entire batch ends.
-            let registry = self.clone();
-            tokio::spawn(async move {
-                use futures::StreamExt;
-
-                let configs: Vec<_> = mcp_manager
-                    .read()
-                    .await
-                    .config()
-                    .servers
-                    .iter()
-                    .filter(|(_, cfg)| cfg.is_enabled())
-                    .map(|(name, cfg)| (name.clone(), cfg.clone()))
-                    .collect();
-                let mut connections = futures::stream::FuturesUnordered::new();
-                for (name, config) in configs {
-                    let manager = Arc::clone(&mcp_manager);
-                    connections.push(async move {
-                        let result = manager.read().await.connect(&name, &config).await;
-                        (name, result)
-                    });
-                }
-
-                // Prune cache entries for servers no longer configured, once.
-                {
-                    let configured: Vec<String> = mcp_manager
-                        .read()
-                        .await
-                        .config()
-                        .servers
-                        .keys()
-                        .cloned()
-                        .collect();
-                    let mut cache = crate::mcp::McpSchemaCache::load();
-                    if cache.retain_servers(&configured) {
-                        cache.save();
-                    }
-                }
-                let mut server_counts: std::collections::BTreeMap<String, usize> =
-                    std::collections::BTreeMap::new();
-                while let Some((name, result)) = connections.next().await {
-                    if let Err(error) = result {
-                        crate::logging::event_rate_limited(
-                            crate::logging::LogLevel::Error,
-                            &format!("mcp_register_failed:{name}"),
-                            std::time::Duration::from_secs(60),
-                            "MCP_REGISTER_FAILED",
-                            vec![("server", name), ("error", format!("{error:#}"))],
-                        );
-                        continue;
-                    }
-                    crate::logging::info(&format!("MCP: Connected to '{name}'"));
-
-                    // Only this server changed. Rebuilding every server's
-                    // proxies and re-reconciling the whole schema cache on each
-                    // of ~13 connections per session made a reload storm spend
-                    // most of its CPU here.
-                    let handler_cpu = crate::server::thread_cpu_ms();
-                    let handler_start = std::time::Instant::now();
-                    let Some(defs) = mcp_manager.read().await.server_tools(&name).await else {
-                        continue;
-                    };
-                    let defs_cpu = crate::server::thread_cpu_ms() - handler_cpu;
-                    let tools = crate::mcp::create_mcp_tools_from_cached(
-                        &name,
-                        &defs,
-                        Arc::clone(&mcp_manager),
-                    );
-                    // Servers with no tools are not listed, matching the
-                    // previous count-by-tool-identity status.
-                    if tools.is_empty() {
-                        server_counts.remove(&name);
-                    } else {
-                        server_counts.insert(name.clone(), tools.len());
-                    }
-                    let build_cpu = crate::server::thread_cpu_ms() - handler_cpu;
-                    registry.refresh_connected_mcp_server(tools, &name).await;
-                    let refresh_cpu = crate::server::thread_cpu_ms() - handler_cpu;
-
-                    let refresh_ms = handler_start.elapsed().as_millis();
-                    // Keep the on-disk schema cache in sync so the next spawn can
-                    // advertise up-to-date tools with zero cache miss (#206).
-                    // A connected server with zero tools is still cached so a
-                    // later startup cannot advertise removed tools.
-                    let config = mcp_manager
-                        .read()
-                        .await
-                        .config()
-                        .servers
-                        .get(&name)
-                        .cloned();
-                    if let Some(config) = config
-                        && crate::mcp::McpSchemaCache::sync_server(&name, &config, &defs)
-                    {
-                        crate::logging::info(
-                            "MCP: updated on-disk tool-schema cache from live connection (#206)",
-                        );
-                    }
-
-                    crate::logging::info(&format!(
-                        "[TIMING] mcp_connected: server={}, tools={}, refresh={}ms, total={}ms, cpu~{:.0}ms (defs~{:.0} build~{:.0} refresh~{:.0})",
-                        name,
-                        server_counts.get(&name).copied().unwrap_or(0),
-                        refresh_ms,
-                        handler_start.elapsed().as_millis(),
-                        crate::server::thread_cpu_ms() - handler_cpu,
-                        defs_cpu,
-                        build_cpu,
-                        refresh_cpu,
-                    ));
-                    // Notify client of MCP status
-                    if let Some(ref tx) = event_tx {
-                        let servers: Vec<String> = server_counts
-                            .iter()
-                            .map(|(name, count)| format!("{}:{}", name, count))
-                            .collect();
-                        let _ = tx.send(crate::protocol::ServerEvent::McpStatus { servers });
-                    }
-                }
-            });
-        }
     }
 
     /// Register self-dev tools (only for canary/self-dev sessions)

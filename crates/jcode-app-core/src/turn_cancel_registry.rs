@@ -23,6 +23,8 @@
 //! cancellation reaches the in-flight provider stream no matter which handle
 //! instance received the request.
 
+pub mod remote;
+
 use jcode_agent_runtime::InterruptSignal;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -86,15 +88,14 @@ pub fn active_turn_signals(session_id: &str) -> Vec<InterruptSignal> {
 /// Snapshot the session IDs that currently own at least one running turn.
 /// Unlike swarm status, these registrations follow the actual turn lifetime.
 pub fn active_session_ids() -> Vec<String> {
-    ACTIVE_TURNS
-        .lock()
-        .map(|map| {
-            map.iter()
-                .filter(|(_, turns)| !turns.is_empty())
-                .map(|(session_id, _)| session_id.clone())
-                .collect()
-        })
-        .unwrap_or_default()
+    let map = ACTIVE_TURNS.lock().unwrap_or_else(|error| {
+        crate::logging::warn("Recovering poisoned active-turn registry while listing sessions");
+        error.into_inner()
+    });
+    map.iter()
+        .filter(|(_, turns)| !turns.is_empty())
+        .map(|(session_id, _)| session_id.clone())
+        .collect()
 }
 
 /// Move every in-flight turn registration from `old_session_id` to
@@ -109,6 +110,7 @@ pub fn active_session_ids() -> Vec<String> {
 /// "Interrupting..." and the model keeps generating (issue #732, regression of
 /// issue #428).
 pub fn rename_active_turns(old_session_id: &str, new_session_id: &str) {
+    remote::rename(old_session_id, new_session_id);
     if old_session_id == new_session_id {
         return;
     }
