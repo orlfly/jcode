@@ -46,6 +46,35 @@ selected for workspace tools. A transient failure of the reverse device
 connection does not block an enrolled text chat if the gateway and account
 are reachable. Voice, video and worker inference still require their device.
 
+#### Reducing a hosted request
+
+Tool definitions count toward a provider's input allowance even on the first
+message. With a native client and gateway supporting `tool_scope.v1`, use
+`jcode --serverless --tool-profile none run 'Explain recursion'` for text only,
+`--tools read,agentgrep` for a named subset, or `--tool-profile minimal` for
+basic workspace tools. Minimal includes shell and file changes. It is **not**
+a sandbox. `--disabled-tools` removes names after selection.
+
+The client sends a per-turn restriction, not tool definitions or permission
+to use anything the gateway would otherwise block. This also applies to nested
+calls and new hosted workers. A restricted submission fails before inference
+if the gateway lacks the capability or the provider controls its own tool loop.
+Older clients, including v1.11.7, do not forward these restrictions. Updating
+only the gateway cannot make those clients request a smaller tool set.
+
+Restricted turns use `scoped-turn` and `scoped-resume` instead of `turn` and
+`resume` so a rollback between the capability check and submission cannot
+silently drop the policy. They can hand off with the original policy, but a
+gateway restart does not automatically dispatch a queued restricted turn.
+
+An OpenRouter **prompt** rejection requires less input. Lowering the output
+limit alone cannot fix it. For a rejected **output reservation**, an updated
+worker can correct an implicit limit once before inference. It keeps explicit
+limits, the selected account and model. If other requests are holding credits,
+wait for them to finish. Safety refusals are not routing failures. If a worker
+disconnects without a receipt, check the conversation and workspace before
+resubmitting anything. A missing reply does not mean the operation failed.
+
 ### Direct mobile Cloud chats
 
 For enrolled accounts, a gateway advertising `mobile.cloud.v1` serves the
@@ -54,6 +83,14 @@ tenant grant. `POST /v1/mobile/turn` also requires a matching account bearer
 and a new turn UUID. The gateway restores committed history under the session
 lease and streams the native turn. The bearer is not saved in the transcript,
 forwarded to an execution guest, or reused for another turn.
+
+On a blank chat, the discovery grant is not a model pin. The gateway reads
+the account's routing snapshot and chooses the highest-ranked eligible pool
+with an automatic Anthropic or OpenAI primary. Missing or unsupported policy
+keeps the discovery default. The phone obtains a matching grant for the same
+tenant **before** submitting the first prompt. This selection neither opens a
+workspace nor changes an existing chat, fork or explicit model choice. A failed
+turn is never replayed to select another provider.
 
 An awake computer, a native session, a synced chat or a regular reverse
 worker does **not** give Cloud access to the computer. On a gateway with
@@ -507,10 +544,13 @@ keeps the current model and named OAuth login, and lets the gateway try other
 eligible accounts if quota runs out. It does not enroll accounts or override
 `provider.same_provider_account_failover = false`.
 
-Only the failed inference is retried. Earlier tool rounds are not rerun, and
-the gateway does not replay a stream after exposing text or tool calls. If the
-runtime reports `hosted inference retries exhausted`, the client pauses rather
-than resubmitting the whole turn. Check any completed tools before resending.
+Only the failed inference is retried. Earlier tool rounds are not rerun.
+The gateway buffers empty reasoning markers, Persistent deadlines and time
+reminders until the first substantive output. An overload during that setup
+can still be retried. Once reasoning text, an answer or a tool call starts,
+the gateway does not retry that stream. If the runtime reports `hosted
+inference retries exhausted`, the client pauses rather than resubmitting
+the whole turn. Check any completed tools before resending.
 
 ### Vault grants and model switches
 
@@ -812,9 +852,9 @@ systemctl is-enabled jcode-serverless-zram.service
 swapon --show
 ```
 
-For daily log compression, check the user and log path in the cron file first.
+For daily log compression, check the user and both log paths in the cron file first.
 The log owner must be able to see gateway file descriptors with `fuser`.
-Requires Bash, psmisc, util-linux, zstd and GNU coreutils. No gateway restart
+Requires Bash, psmisc, util-linux, zstd, gzip and GNU coreutils. No gateway restart
 is needed. Never compress tenant sessions or the durable telemetry outbox.
 
 ```sh
@@ -826,5 +866,13 @@ The job skips today's file, open or recently written files and files up to
 1 MiB. It compares decompressed bytes before replacing a closed log and keeps
 its modification time. `jcode-YYYY-MM-DD.zst.log` keeps the normal `jcode-*.log`
 seven-day expiry rule. Use `zstd -dc` for these archives, not a plain text reader.
+
+The second entry is for the host daemon, not a tenant. It passes `--memory`
+on the log owner's `$HOME/.jcode/logs/memory` directory. It only archives past
+UTC dates of `server-runtime-memory-` and `client-runtime-memory-` diagnostics.
+The `.gz.jsonl` suffix preserves the daemon's existing count-based rotation.
+Use `scripts/analyze_runtime_memory_log.py` from this revision or `gzip -dc`
+to read these archives. Omit this entry if other readers require plain JSONL.
+
 Remove the cron file to suspend compaction. To disable zram for the **next**
 boot, run `systemctl disable jcode-serverless-zram.service` without `--now`.
