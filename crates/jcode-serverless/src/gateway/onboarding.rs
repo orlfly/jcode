@@ -13,6 +13,7 @@
 //!
 //! Admin-only diagnostics. Writes are best effort and never fail a turn.
 use super::*;
+use crate::TenantStore;
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -38,6 +39,8 @@ pub struct OnboardingEvent {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TenantOnboardingSnapshot {
     pub tenant_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feedback: Option<ExperienceFeedback>,
     /// `not_started` (no submission yet), `stuck` (submitted, never completed
     /// a turn), or `completed`.
     pub state: String,
@@ -62,6 +65,12 @@ pub struct TenantOnboardingSnapshot {
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 struct Ledger {
+    #[serde(default)]
+    survey_sessions: Vec<String>,
+    #[serde(default)]
+    feedback_invited: Vec<String>,
+    #[serde(default)]
+    feedback: Option<ExperienceFeedback>,
     tracked_since_unix_s: u64,
     #[serde(default)]
     first_completed_turn_unix_s: Option<u64>,
@@ -75,27 +84,31 @@ struct Ledger {
     events: Vec<OnboardingEvent>,
 }
 
+#[derive(Default)]
 struct SessionFiles {
     transcripts: Vec<String>,
     checkpoints: Vec<String>,
 }
 
+impl SessionFiles {
+    fn observe(&mut self, name: &str) {
+        if let Some(id) = name.strip_suffix(".checkpoint.json") {
+            self.checkpoints.push(id.to_owned());
+        } else if let Some(id) = name.strip_suffix(".json") {
+            self.transcripts.push(id.to_owned());
+        }
+    }
+}
+
 fn session_files(tenant_dir: &Path) -> SessionFiles {
-    let mut out = SessionFiles {
-        transcripts: Vec::new(),
-        checkpoints: Vec::new(),
-    };
+    let mut out = SessionFiles::default();
     let Ok(dir) = std::fs::read_dir(tenant_dir.join("sessions")) else {
         return out;
     };
     for entry in dir.take(10_000).flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if let Some(id) = name.strip_suffix(".checkpoint.json") {
-            out.checkpoints.push(id.to_owned());
-        } else if let Some(id) = name.strip_suffix(".json") {
-            out.transcripts.push(id.to_owned());
-        }
+        out.observe(name);
     }
     out
 }
@@ -117,7 +130,11 @@ pub(super) fn redact(text: &str) -> String {
             out.push_str(word);
         }
     }
-    out
+    // Also cover other provider keys, quoted text and shell assignments.
+    match jcode_provider_metadata::redact_key_tokens(&out) {
+        std::borrow::Cow::Borrowed(_) => out,
+        std::borrow::Cow::Owned(masked) => masked,
+    }
 }
 
 fn preview(text: &str, max: usize) -> String {
@@ -137,21 +154,69 @@ fn read_ledger(tenant_dir: &Path) -> Option<Ledger> {
     if !meta.is_file() || meta.len() > MAX_LEDGER_BYTES {
         return None;
     }
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    // Old ledgers predate some of the key prefixes. Redact the operator view
+    // on read too, without modifying historical tenant data on disk.
+    let mut ledger: Ledger = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    for event in &mut ledger.events {
+        event.detail = redact(&event.detail);
+    }
+    if let Some(feedback) = &mut ledger.feedback {
+        feedback.comment = redact(&feedback.comment);
+    }
+    Some(ledger)
+}
+
+fn missing(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+}
+
+fn scoped_ledger(store: &TenantStore) -> Result<Option<Ledger>> {
+    use std::io::Read;
+    let file = match store.scoped_reader(LEDGER) {
+        Ok(file) => file,
+        Err(e) if missing(&e) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_LEDGER_BYTES + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_LEDGER_BYTES,
+        "oversized onboarding ledger"
+    );
+    Ok(Some(serde_json::from_slice(&bytes)?))
+}
+
+fn scoped_sessions(store: &TenantStore) -> Result<SessionFiles> {
+    #[cfg(unix)]
+    if !store.tenant_id().is_local() {
+        let dir = match store.open_sessions_dir() {
+            Ok(dir) => dir,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(SessionFiles::default());
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = SessionFiles::default();
+        for entry in rustix::fs::Dir::read_from(&dir)?.take(10_002) {
+            let entry = entry?;
+            let Ok(name) = entry.file_name().to_str() else {
+                continue;
+            };
+            out.observe(name);
+        }
+        return Ok(out);
+    }
+    Ok(session_files(store.root()))
 }
 
 /// Read-modify-write under a file lock shared by every gateway generation.
-fn update(tenant_dir: &Path, op: impl FnOnce(&mut Ledger, &SessionFiles)) -> Result<()> {
-    std::fs::create_dir_all(tenant_dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(tenant_dir.join(LOCK))?;
+fn update(store: &TenantStore, op: impl FnOnce(&mut Ledger, &SessionFiles)) -> Result<()> {
+    let lock = store.scoped_lock_file(LOCK)?;
     lock.lock()?;
-    let files = session_files(tenant_dir);
-    let mut ledger = read_ledger(tenant_dir).unwrap_or_else(|| Ledger {
+    let files = scoped_sessions(store)?;
+    let mut ledger = scoped_ledger(store)?.unwrap_or_else(|| Ledger {
         tracked_since_unix_s: now_unix_s(),
         ..Ledger::default()
     });
@@ -167,25 +232,65 @@ fn update(tenant_dir: &Path, op: impl FnOnce(&mut Ledger, &SessionFiles)) -> Res
         };
         ledger.sessions.remove(&first);
     }
-    let tmp = tenant_dir.join(format!("{LEDGER}.pending"));
-    std::fs::write(&tmp, serde_json::to_vec(&ledger)?)?;
-    std::fs::rename(tmp, tenant_dir.join(LEDGER))?;
-    Ok(())
+    store.replace_scoped(LEDGER, &serde_json::to_vec(&ledger)?)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExperienceFeedback {
+    pub rating: Option<u8>,
+    #[serde(default)]
+    pub comment: String,
+}
+
+// The TUI counts visible user prompts, not provider calls or tool rounds.
+// Claim once under the cross-process lock even if several clients are attached.
+pub(super) fn claim_invitation(store: &TenantStore, session: &str) -> Result<bool> {
+    let eligible = |ledger: &Ledger| {
+        ledger.feedback.is_none()
+            && ledger.survey_sessions.iter().any(|s| s == session)
+            && !ledger.feedback_invited.iter().any(|s| s == session)
+    };
+    if !scoped_ledger(store)?.as_ref().is_some_and(eligible) {
+        return Ok(false);
+    }
+    let mut claimed = false;
+    update(store, |ledger, _| {
+        if eligible(ledger) {
+            ledger.feedback_invited.push(session.to_owned());
+            claimed = true;
+        }
+    })?;
+    Ok(claimed)
+}
+
+/// Only the authenticated runtime's tool can write the account-linked response.
+pub fn submit_feedback(store: &TenantStore, mut feedback: ExperienceFeedback) -> Result<()> {
+    anyhow::ensure!(
+        feedback.rating.is_none_or(|r| (1..=5).contains(&r)),
+        "Invalid rating"
+    );
+    feedback
+        .comment
+        .retain(|c| !c.is_control() || c.is_whitespace());
+    feedback.comment = preview(&feedback.comment, 1800);
+    anyhow::ensure!(!feedback.comment.is_empty(), "Empty feedback");
+    update(store, |ledger, _| ledger.feedback = Some(feedback))
 }
 
 fn log_err(result: Result<()>) {
     if let Err(error) = result {
-        eprintln!("gateway onboarding ledger write failed: {error:#}");
+        crate::gateway::oplog::log(format!("gateway onboarding ledger write failed: {error:#}"));
     }
 }
 
 /// Record an event that only matters while the tenant has never completed a
 /// turn. No-op afterwards, so steady-state traffic never touches the ledger.
-pub(super) fn record_event(tenant_dir: &Path, kind: &str, session: Option<&str>, detail: &str) {
-    if !session_files(tenant_dir).transcripts.is_empty() {
+pub(super) fn record_event(store: &TenantStore, kind: &str, session: Option<&str>, detail: &str) {
+    if scoped_sessions(store).is_ok_and(|s| !s.transcripts.is_empty()) {
         return;
     }
-    log_err(update(tenant_dir, |ledger, files| {
+    log_err(update(store, |ledger, files| {
         if files.transcripts.is_empty() {
             ledger.events.push(OnboardingEvent {
                 at_unix_s: now_unix_s(),
@@ -199,17 +304,29 @@ pub(super) fn record_event(tenant_dir: &Path, kind: &str, session: Option<&str>,
 
 /// Call before the turn checkpoint is written so a session's first submission
 /// is observable. Fixes the session's onboarding verdict exactly once.
-pub(super) fn record_submission(tenant_dir: &Path, session: &str, provider: &str, prompt: &str) {
-    let files = session_files(tenant_dir);
+pub(super) fn record_submission(store: &TenantStore, session: &str, provider: &str, prompt: &str) {
+    let Ok(files) = scoped_sessions(store) else {
+        return;
+    };
     let first_submission = !files.checkpoints.iter().any(|s| s == session)
         && !files.transcripts.iter().any(|s| s == session);
     let onboarding = files.transcripts.is_empty();
     if !first_submission && !onboarding {
         return;
     }
-    log_err(update(tenant_dir, |ledger, files| {
+    log_err(update(store, |ledger, files| {
         let onboarding = files.transcripts.is_empty();
         if first_submission {
+            // Never treat an existing tenant's next session as their first after an upgrade.
+            if ledger.survey_sessions.len() < 2
+                && !ledger.sessions.contains_key(session)
+                && (!ledger.survey_sessions.is_empty()
+                    || (ledger.sessions.is_empty()
+                        && files.transcripts.is_empty()
+                        && files.checkpoints.is_empty()))
+            {
+                ledger.survey_sessions.push(session.to_owned());
+            }
             ledger
                 .sessions
                 .entry(session.to_owned())
@@ -229,7 +346,7 @@ pub(super) fn record_submission(tenant_dir: &Path, session: &str, provider: &str
 /// Record a turn outcome. `session_turn` is the 1-based completed-turn count
 /// for this session on success.
 pub(super) fn record_outcome(
-    tenant_dir: &Path,
+    store: &TenantStore,
     session: &str,
     status: &str,
     detail: &str,
@@ -238,27 +355,29 @@ pub(super) fn record_outcome(
 ) {
     let ok = status.starts_with("200");
     if ok {
-        let files = session_files(tenant_dir);
+        let Ok(files) = scoped_sessions(store) else {
+            return;
+        };
         let exact_first = session_turn == Some(1)
             && files.transcripts.len() == 1
             && files.transcripts[0] == session;
-        let Some(ledger) = read_ledger(tenant_dir) else {
+        let Ok(Some(ledger)) = scoped_ledger(store) else {
             if exact_first {
-                log_err(update(tenant_dir, |l, _| {
+                log_err(update(store, |l, _| {
                     mark_completed(l, session, latency_ms, true)
                 }));
             }
             return;
         };
         if ledger.first_completed_turn_unix_s.is_none() && !ledger.completion_untracked {
-            log_err(update(tenant_dir, |l, _| {
+            log_err(update(store, |l, _| {
                 mark_completed(l, session, latency_ms, exact_first)
             }));
         }
         return;
     }
     record_event(
-        tenant_dir,
+        store,
         "failed",
         Some(session),
         &format!("{status}: {detail} ({}s)", latency_ms / 1000),
@@ -288,7 +407,7 @@ struct CheckpointPreview {
     prompt: String,
     #[serde(default)]
     provider: String,
-    #[serde(default)]
+    #[serde(default, alias = "unfinished")]
     in_flight: bool,
     #[serde(default)]
     updated_at_unix_s: u64,
@@ -365,6 +484,7 @@ pub(super) fn snapshot_tenant(tenant_id: &str, tenant_dir: &Path) -> TenantOnboa
     };
     TenantOnboardingSnapshot {
         tenant_id: tenant_id.to_owned(),
+        feedback: ledger.as_ref().and_then(|l| l.feedback.clone()),
         state: if !never_completed {
             "completed"
         } else if submitted.is_empty() {
@@ -458,22 +578,88 @@ mod tests {
     }
 
     #[test]
+    fn invitations_follow_submission_order_and_stop_after_feedback() {
+        let dir = tempfile::tempdir().unwrap();
+        let tenant =
+            |id| TenantStore::for_tenant(dir.path(), TenantId::remote(id).unwrap()).unwrap();
+        let a = tenant("a");
+        for id in ["z", "z", "b", "a"] {
+            record_submission(&a, id, "test", "");
+        }
+        assert!(claim_invitation(&a, "z").unwrap());
+        assert!(!claim_invitation(&a, "z").unwrap());
+        assert!(claim_invitation(&a, "b").unwrap());
+        assert!(!claim_invitation(&a, "a").unwrap());
+        let b = tenant("b");
+        record_submission(&b, "s", "test", "");
+        submit_feedback(
+            &b,
+            ExperienceFeedback {
+                rating: Some(4),
+                comment: "nice\nsetup sk-1234567890123456".into(),
+            },
+        )
+        .unwrap();
+        assert!(!claim_invitation(&b, "s").unwrap());
+        assert_eq!(
+            snapshot_tenant("b", b.root()).feedback.unwrap().comment,
+            "nice setup sk-<redacted>"
+        );
+        assert!(snapshot_tenant("a", a.root()).feedback.is_none());
+        let old = tenant("old");
+        old.write_scoped("sessions/prior.json", b"{}").unwrap();
+        record_submission(&old, "next", "test", "");
+        assert!(!claim_invitation(&old, "next").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_onboarding_data_never_affects_another_tenant() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let tenant =
+            |id| TenantStore::for_tenant(root.path(), TenantId::remote(id).unwrap()).unwrap();
+        let a = tenant("a");
+        let b = tenant("b");
+        record_event(&b, "grant", None, "private");
+        let original = b.read_scoped(LEDGER).unwrap();
+        std::fs::create_dir(a.root()).unwrap();
+        symlink(b.root().join(LEDGER), a.root().join(LEDGER)).unwrap();
+        assert!(update(&a, |_, _| panic!("foreign ledger accepted")).is_err());
+        assert_eq!(b.read_scoped(LEDGER).unwrap(), original);
+        b.write_scoped("sessions/private.json", b"{}").unwrap();
+        symlink(b.sessions_dir(), a.sessions_dir()).unwrap();
+        assert!(scoped_sessions(&a).is_err());
+    }
+
+    #[test]
+    fn oversized_ledger_is_not_overwritten_on_read_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let store = TenantStore::for_tenant(root.path(), TenantId::remote("a").unwrap()).unwrap();
+        let bytes = vec![b' '; MAX_LEDGER_BYTES as usize + 1];
+        store.write_scoped(LEDGER, &bytes).unwrap();
+        assert!(update(&store, |_, _| panic!("unexpected update")).is_err());
+        assert_eq!(store.read_scoped(LEDGER).unwrap(), bytes);
+    }
+
+    #[test]
     fn live_sessions_are_classified_at_first_submission() {
         let dir = tempfile::tempdir().unwrap();
-        let t = dir.path();
-        record_event(t, "grant", None, "anthropic uploaded=0");
-        record_submission(t, "s1", "anthropic", "hi");
+        let store = TenantStore::for_tenant(dir.path(), TenantId::remote("t").unwrap()).unwrap();
+        let t = store.root();
+        record_event(&store, "grant", None, "anthropic uploaded=0");
+        record_submission(&store, "s1", "anthropic", "hi");
         write(
             t,
             "sessions/s1.checkpoint.json",
             r#"{"prompt":"hi","in_flight":true}"#,
         );
-        record_outcome(t, "s1", "409 Conflict", "not in vault", 1200, None);
-        record_submission(t, "s2", "anthropic", "again");
+        record_outcome(&store, "s1", "409 Conflict", "not in vault", 1200, None);
+        record_submission(&store, "s2", "anthropic", "again");
         write(t, "sessions/s2.checkpoint.json", "{}");
         write(t, "sessions/s2.json", "{}");
-        record_outcome(t, "s2", "200 OK", "", 3000, Some(1));
-        record_submission(t, "s3", "openai", "later work");
+        record_outcome(&store, "s2", "200 OK", "", 3000, Some(1));
+        record_submission(&store, "s3", "openai", "later work");
         let snap = snapshot_tenant("t", t);
         assert_eq!(snap.state, "completed");
         assert_eq!(snap.onboarding_sessions, vec!["s1", "s2"]);
@@ -523,15 +709,38 @@ mod tests {
     #[test]
     fn completions_seen_out_of_order_are_not_called_first() {
         let dir = tempfile::tempdir().unwrap();
-        let t = dir.path();
-        record_submission(t, "s1", "anthropic", "hi");
+        let store = TenantStore::for_tenant(dir.path(), TenantId::remote("t").unwrap()).unwrap();
+        let t = store.root();
+        record_submission(&store, "s1", "anthropic", "hi");
         // Another generation completed two sessions without this ledger.
         write(t, "sessions/s0.json", "{}");
         write(t, "sessions/s1.json", "{}");
-        record_outcome(t, "s1", "200 OK", "", 10, Some(1));
+        record_outcome(&store, "s1", "200 OK", "", 10, Some(1));
         let snap = snapshot_tenant("t", t);
         assert_eq!(snap.first_completed_turn_unix_s, None);
         assert!(snap.events.iter().all(|e| e.kind != "completed"));
+    }
+
+    #[test]
+    fn masks_tokens_in_new_and_preexisting_onboarding_views() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = TenantStore::for_tenant(dir.path(), TenantId::remote("t").unwrap()).unwrap();
+        let key = "hf_0123456789abcdefghijklmnop";
+        record_submission(&store, "s", "openai", key);
+        let bytes = store.read_scoped(LEDGER).unwrap();
+        let mut old: Ledger = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(old.events[0].detail, "openai · hf_[redacted]");
+        old.events[0].detail = format!("openai · {key}");
+        old.feedback = Some(ExperienceFeedback {
+            rating: None,
+            comment: format!("token={key}"),
+        });
+        let original = serde_json::to_vec(&old).unwrap();
+        store.replace_scoped(LEDGER, &original).unwrap();
+        let snapshot = snapshot_tenant("t", store.root());
+        assert!(!serde_json::to_string(&snapshot).unwrap().contains(key));
+        assert_eq!(snapshot.events[0].detail, "openai · hf_[redacted]");
+        assert_eq!(store.read_scoped(LEDGER).unwrap(), original);
     }
 
     #[test]

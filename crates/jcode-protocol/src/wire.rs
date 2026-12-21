@@ -64,6 +64,7 @@ pub enum Request {
         /// Out-of-band client provenance for rendering. Never part of provider input.
         #[serde(default, skip_serializing_if = "is_false")]
         jarvis_voice: bool,
+        /// Images and videos as `(MIME type, standard base64)` pairs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<(String, String)>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -94,6 +95,7 @@ pub enum Request {
         /// Out-of-band client provenance for rendering. Never part of provider input.
         #[serde(default, skip_serializing_if = "is_false")]
         jarvis_voice: bool,
+        /// Images and videos as `(MIME type, standard base64)` pairs.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         images: Vec<(String, String)>,
         /// If true, can skip remaining tools at injection point C
@@ -202,6 +204,9 @@ pub enum Request {
         selfdev: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         target_session_id: Option<String>,
+        /// Attach only to the named in-memory agent. Never restore or create a session.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_live: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_instance_id: Option<String>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -412,6 +417,10 @@ pub enum Request {
         /// Automatic retries must revalidate the server's current account pool.
         #[serde(default, skip_serializing_if = "is_false")]
         automatic_failover: bool,
+        /// An accepted manual fallback will resend the failed input. This only
+        /// requests receipt matching, not automatic route authorization.
+        #[serde(default, skip_serializing_if = "is_false")]
+        retry_failed_input: bool,
     },
 
     /// Set or clear the session-scoped subagent model preference.

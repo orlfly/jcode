@@ -7,12 +7,14 @@
 //! readers never need a live connection.
 
 use anyhow::{Context, Result};
-use std::sync::{Mutex, OnceLock};
+use std::sync::Mutex;
 
-fn client_session_write_cache() -> &'static Mutex<Option<String>> {
-    static CACHE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(None))
+struct ClientSessionWrite {
+    session_id: String,
+    socket_override: Option<std::path::PathBuf>,
 }
+
+static CLIENT_SESSION_WRITE_CACHE: Mutex<Option<ClientSessionWrite>> = Mutex::new(None);
 
 pub fn remember_last_focused_session(session_id: &str) -> Result<()> {
     let session_id = session_id.trim();
@@ -46,15 +48,25 @@ pub fn remember_current_client_session(session_id: &str) -> Result<()> {
     if session_id.is_empty() {
         return Ok(());
     }
-    if let Ok(cache) = client_session_write_cache().lock()
-        && cache.as_deref() == Some(session_id)
-    {
+    // Focus can be recorded before background startup selects the final
+    // daemon. A resumed session keeps its ID across that socket change.
+    let mut cache = CLIENT_SESSION_WRITE_CACHE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let socket_override = jcode_env::var_os("JCODE_SOCKET").map(std::path::PathBuf::from);
+    if cache.as_ref().is_some_and(|last| {
+        last.session_id == session_id && last.socket_override == socket_override
+    }) {
         return Ok(());
     }
-    remember_client_session(std::process::id(), session_id)?;
-    if let Ok(mut cache) = client_session_write_cache().lock() {
-        *cache = Some(session_id.to_string());
-    }
+    let socket = socket_override
+        .clone()
+        .unwrap_or_else(|| crate::storage::runtime_dir().join("jcode.sock"));
+    remember_client_session(std::process::id(), session_id, &socket)?;
+    *cache = Some(ClientSessionWrite {
+        session_id: session_id.to_owned(),
+        socket_override,
+    });
     Ok(())
 }
 
@@ -105,7 +117,7 @@ fn client_sessions_dir() -> Result<std::path::PathBuf> {
 }
 
 /// Record which session a TUI client process is showing. Keyed by client PID.
-fn remember_client_session(pid: u32, session_id: &str) -> Result<()> {
+fn remember_client_session(pid: u32, session_id: &str, socket: &std::path::Path) -> Result<()> {
     let dir = client_sessions_dir()?;
     crate::storage::ensure_dir(&dir)?;
     // Opportunistically drop markers of exited clients.
@@ -139,9 +151,6 @@ fn remember_client_session(pid: u32, session_id: &str) -> Result<()> {
     // sidecar lets external dictation reach clients on dedicated daemons.
     let sockets = crate::storage::jcode_dir()?.join("client_sockets");
     crate::storage::ensure_dir(&sockets)?;
-    let socket = jcode_env::var_os("JCODE_SOCKET")
-        .map(std::path::PathBuf::from)
-        .unwrap_or_else(|| crate::storage::runtime_dir().join("jcode.sock"));
     std::fs::write(
         sockets.join(pid.to_string()),
         socket.as_os_str().as_encoded_bytes(),
@@ -228,6 +237,14 @@ pub fn clients_showing_session(session_id: &str) -> Vec<u32> {
     }
 }
 
+/// Snapshot all live TUI registrations, including clients of dedicated daemons.
+#[cfg(target_os = "linux")]
+pub(crate) fn registered_clients() -> Result<Vec<(u32, String)>> {
+    Ok(registered_clients_in(&client_sessions_dir()?, |pid, _| {
+        pid != std::process::id() && is_live_jcode_client(pid)
+    }))
+}
+
 fn clients_showing_session_in(
     dir: &std::path::Path,
     session_id: &str,
@@ -238,10 +255,24 @@ fn clients_showing_session_in(
     if session_id.is_empty() {
         return Vec::new();
     }
+    let mut pids: Vec<_> = registered_clients_in(dir, |pid, shown| {
+        pid != own_pid && shown == session_id && is_live(pid)
+    })
+    .into_iter()
+    .map(|(pid, _)| pid)
+    .collect();
+    pids.sort_unstable();
+    pids
+}
+
+fn registered_clients_in(
+    dir: &std::path::Path,
+    include: impl Fn(u32, &str) -> bool,
+) -> Vec<(u32, String)> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
-    let mut pids: Vec<u32> = entries
+    entries
         .flatten()
         .filter_map(|entry| {
             let pid = match entry.file_name().to_str()?.parse::<u32>() {
@@ -256,11 +287,40 @@ fn clients_showing_session_in(
                     return None;
                 }
             };
-            (pid != own_pid && shown.trim() == session_id && is_live(pid)).then_some(pid)
+            let shown = shown.trim();
+            (!shown.is_empty() && include(pid, shown)).then(|| (pid, shown.to_owned()))
         })
-        .collect();
-    pids.sort_unstable();
-    pids
+        .collect()
+}
+
+/// The process and its ancestors, nearest first. On Linux the nearest owner
+/// of a compositor window is usually the terminal hosting the client.
+pub fn process_ancestry(pid: u32) -> Vec<u32> {
+    let mut chain = Vec::new();
+    let mut pid = pid;
+    while pid > 1 && !chain.contains(&pid) {
+        chain.push(pid);
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            break;
+        };
+        // The command name may contain spaces and parentheses; the parent pid
+        // is the second field after the final ')'.
+        let Some(parent) = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(1))
+            .and_then(|ppid| match ppid.parse::<u32>() {
+                Ok(parent) => Some(parent),
+                Err(error) => {
+                    crate::logging::debug(&format!("invalid parent pid for {pid}: {error}"));
+                    None
+                }
+            })
+        else {
+            break;
+        };
+        pid = parent;
+    }
+    chain
 }
 
 /// A marker PID can be reused after its client exits, so require the process
@@ -299,6 +359,13 @@ mod tests {
         let found = clients_showing_session_in(dir.path(), "a", 13, |pid| pid != 14);
         assert_eq!(found, vec![10, 11]);
         assert!(clients_showing_session_in(dir.path(), " ", 13, |_| true).is_empty());
+        std::fs::write(dir.path().join("16"), " \n").unwrap();
+        let mut clients = super::registered_clients_in(dir.path(), |pid, _| pid < 13);
+        clients.sort();
+        assert_eq!(
+            clients,
+            vec![(10, "a".into()), (11, "a".into()), (12, "b".into())]
+        );
     }
 
     #[test]
@@ -307,7 +374,7 @@ mod tests {
         let prev = jcode_env::var_os("JCODE_HOME");
         let temp = tempfile::TempDir::new().expect("tempdir");
         crate::env::set_var("JCODE_HOME", temp.path());
-        if let Ok(mut cache) = super::client_session_write_cache().lock() {
+        if let Ok(mut cache) = super::CLIENT_SESSION_WRITE_CACHE.lock() {
             *cache = None;
         }
 
@@ -345,6 +412,30 @@ fn last_focused_session_path() -> Result<std::path::PathBuf> {
 
 #[cfg(test)]
 mod socket_tests {
+    #[test]
+    fn resumed_session_rewrites_socket_after_background_selection() {
+        let _guard = crate::storage::lock_test_env();
+        let temp = tempfile::tempdir().unwrap();
+        let _home = jcode_env::EnvVarGuard::set("JCODE_HOME", temp.path());
+        let private = temp.path().join("private.sock");
+        let pooled = temp.path().join("pooled.sock");
+        let _socket = jcode_env::EnvVarGuard::set("JCODE_SOCKET", &private);
+        let sockets = temp.path().join("client_sockets");
+        let pid = std::process::id();
+        let session = "session_resume_1";
+
+        super::remember_current_client_session(session).unwrap();
+        assert_eq!(super::read_client_socket(&sockets, pid), Some(private));
+        jcode_env::set_var("JCODE_SOCKET", &pooled);
+        super::remember_current_client_session(session).unwrap();
+        assert_eq!(super::read_client_socket(&sockets, pid), Some(pooled));
+        assert_eq!(
+            super::registered_client_session(pid).as_deref(),
+            Some(session)
+        );
+        assert!(!super::last_focused_session_path().unwrap().exists());
+    }
+
     #[test]
     fn dedicated_socket_marker_roundtrips_and_missing_markers_fall_back() {
         let dir = tempfile::tempdir().unwrap();

@@ -28,6 +28,10 @@ pub(crate) struct Args {
     #[arg(long, global = true)]
     pub(crate) jarvis: bool,
 
+    /// Preserve /jarvis scope when the terminal re-execs to resume a session.
+    #[arg(long, global = true, hide = true, requires = "jarvis")]
+    pub(crate) jarvis_session_only: bool,
+
     /// Experimental continuous microphone capture with actionable-speech gating
     #[arg(long, global = true)]
     pub(crate) jarvis_always_on: bool,
@@ -225,6 +229,10 @@ pub(crate) enum Command {
         /// Emit newline-delimited JSON events while the response streams
         #[arg(long, conflicts_with = "json")]
         ndjson: bool,
+
+        /// Attach a local video for a video-capable model (repeatable, 16 MiB per file)
+        #[arg(long, value_name = "PATH")]
+        video: Vec<std::path::PathBuf>,
 
         /// The message to send
         message: String,
@@ -683,6 +691,10 @@ pub(crate) enum Command {
     /// Show a live macOS menu bar indicator with running/streaming session counts
     #[command(alias = "menu-bar", alias = "statusbar")]
     Menubar {
+        /// Start the configured helper if missing, then exit (bundled Desktop).
+        #[arg(long, hide = true, conflicts_with_all = ["once", "json"])]
+        ensure: bool,
+
         /// Print the current counts once as text and exit (no menu bar item)
         #[arg(long)]
         once: bool,
@@ -777,6 +789,27 @@ pub(crate) enum ServerCommand {
         persist: bool,
     },
 
+    /// Share this computer with your Jcode Cloud chats until Ctrl-C.
+    ///
+    /// Sign in first with `jcode account login`. This connects directly to
+    /// https://runtime.jcode.sh. Selected chats get full local shell access
+    /// as your user. The working directory is not a sandbox.
+    #[command(group(clap::ArgGroup::new("scope").required(true).args(["session", "all_chats"])))]
+    Share {
+        /// Allow only this Cloud chat (session_exec-...)
+        #[arg(long, value_name = "ID", value_parser = parse_share_session)]
+        session: Option<String>,
+        /// Allow all current and future Cloud chats on your signed-in account
+        #[arg(long)]
+        all_chats: bool,
+        /// Device name for the env tool (default: this computer's hostname)
+        #[arg(long, value_parser = parse_share_name)]
+        name: Option<String>,
+        /// Local starting directory (default: current directory)
+        #[arg(long)]
+        workdir: Option<std::path::PathBuf>,
+    },
+
     /// Run the multi-tenant serverless agent gateway (`start_agent_gateway`)
     /// wired to the real Agent loop and reverse-connected exec-workers.
     ServerlessGateway {
@@ -847,6 +880,18 @@ pub(crate) enum ServerCommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+fn parse_share_session(value: &str) -> Result<String, &'static str> {
+    crate::serverless::gateway::valid_mobile_id(value)
+        .then(|| value.to_owned())
+        .ok_or("expected a Cloud chat ID starting with session_exec-")
+}
+
+fn parse_share_name(value: &str) -> Result<String, &'static str> {
+    crate::serverless::gateway::valid_device_name(value)
+        .then(|| value.to_owned())
+        .ok_or("choose a non-reserved name like xps14 (1-48 ASCII letters or digits, with ._- allowed after the first character)")
 }
 
 #[derive(Subcommand, Debug)]
@@ -1719,6 +1764,62 @@ pub(crate) enum OntologyCommand {
         #[arg(long, default_value = "project")]
         scope: String,
     },
+}
+
+#[test]
+fn share_mobile_requires_an_explicit_unambiguous_scope() {
+    // As with the other CLI parser tests, the full Clap tree needs a larger
+    // stack in unoptimized test builds.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(check_share_scope)
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+#[cfg(test)]
+fn check_share_scope() {
+    let parse = |args: &[&str]| {
+        Args::try_parse_from(
+            ["jcode", "server", "share"]
+                .into_iter()
+                .chain(args.iter().copied()),
+        )
+        .map(|args| args.command)
+    };
+    assert!(matches!(
+        parse(&["--session", "session_exec-abc", "--name", "xps14", "--workdir", "."]),
+        Ok(Some(Command::Server {
+            action: ServerCommand::Share {
+                session: Some(id), all_chats: false, name: Some(name), workdir: Some(dir),
+            },
+        })) if id == "session_exec-abc" && name == "xps14" && dir == std::path::Path::new(".")
+    ));
+    assert!(matches!(
+        parse(&["--all-chats"]),
+        Ok(Some(Command::Server {
+            action: ServerCommand::Share {
+                session: None,
+                all_chats: true,
+                name: None,
+                workdir: None,
+            },
+        }))
+    ));
+    for invalid in [
+        &[][..],
+        &["--session", "session_exec-abc", "--all-chats"],
+        &["--session", "*"],
+        &["--session", "session_exec-"],
+        &["--session", "tenant::mobile::session_exec-abc"],
+        &["--all-chats", "--name", "Sandbox"],
+        &["--all-chats", "--name", "device\nheader"],
+        &["--all-chats", "--connect", "http://localhost"],
+        &["--all-chats", "--grant", "not-accepted"],
+    ] {
+        assert!(parse(invalid).is_err(), "accepted {invalid:?}");
+    }
 }
 
 #[cfg(test)]

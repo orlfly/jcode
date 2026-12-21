@@ -29,6 +29,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::IsTerminal;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// Label for the first-run suggested review action.
@@ -265,7 +266,7 @@ struct PreviewRenderCache {
     wrapped_lines: Vec<Line<'static>>,
     image_regions: Vec<jcode_tui_messages::ImageRegion>,
     /// (wrapped line index, display number, text) for every user prompt.
-    user_prompt_markers: Vec<(usize, usize, String)>,
+    user_prompt_markers: Vec<(usize, usize, Arc<str>)>,
     /// Whether the content overflows and a scrollbar column is reserved.
     show_scrollbar: bool,
     /// First wrapped-line index that contains a highlighted search match, if
@@ -1921,11 +1922,7 @@ impl SessionPicker {
                 .map(|(idx, (&line, text))| (line, idx + 1, text.clone()))
                 .collect();
             let tokens = loading::search_query_tokens(&cache.key.search_query);
-            cache.first_match_line = cache.wrapped_lines.iter().position(|line| {
-                let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-                let lower = text.to_lowercase();
-                tokens.iter().any(|token| lower.contains(token.as_str()))
-            });
+            cache.first_match_line = cache.match_line(&tokens);
         }
         geometry
     }

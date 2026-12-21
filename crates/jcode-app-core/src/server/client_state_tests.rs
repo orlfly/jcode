@@ -1,6 +1,4 @@
-use super::handle_get_history;
-use super::handle_get_model_catalog;
-use super::session_activity_snapshot;
+use super::{handle_get_history, handle_get_model_catalog, session_activity_snapshot};
 use crate::agent::Agent;
 use crate::message::{Message, ToolDefinition};
 use crate::provider::{EventStream, Provider};
@@ -512,6 +510,7 @@ async fn turn_identity_busy_history_bootstraps_active_turn_and_idle_watermark() 
             "test",
             "test",
             None,
+            super::HistoryPayloadMode::Full,
             false,
             true,
             None,
@@ -616,6 +615,7 @@ async fn handle_get_history_busy_fresh_session_returns_empty_without_waiting() {
             "test-server",
             "test",
             None,
+            super::HistoryPayloadMode::Full,
             false,
             false,
             None,
@@ -861,6 +861,7 @@ async fn assert_history_service_tier_and_pdf_capability(
                 "server-name",
                 "🔥",
                 None,
+                super::HistoryPayloadMode::Full,
                 supports_pdf_panels,
                 false,
                 None,
@@ -979,6 +980,9 @@ async fn assert_history_service_tier_and_pdf_capability(
 #[path = "client_state_tests/model_catalog.rs"]
 mod model_catalog;
 
+#[path = "client_state_tests/hosted_identity.rs"]
+mod hosted_identity;
+
 struct ReloadHistoryEnvGuard {
     prev_home: Option<std::ffi::OsString>,
     prev_runtime: Option<std::ffi::OsString>,
@@ -1027,6 +1031,88 @@ fn write_pending_user_session(
         }],
     );
     session.save()
+}
+
+#[test]
+fn history_reload_does_not_resubmit_a_quota_rejected_prompt() -> Result<()> {
+    use crate::session::{Session, SessionStatus};
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::TempDir::new()?;
+    let runtime = tempfile::TempDir::new()?;
+    let _guard = ReloadHistoryEnvGuard::new(home.path(), runtime.path());
+    let id = "session_quota_rejected";
+    write_pending_user_session(id, SessionStatus::Active)?;
+    crate::server::write_reload_state(
+        "reload-after-quota",
+        "test-hash",
+        crate::server::ReloadPhase::SocketReady,
+        Some(id.into()),
+    );
+    let mut session = Session::load(id)?;
+    session.record_replay_display_message(
+        "error",
+        None,
+        "selected serverless account has exhausted its usage quota",
+    );
+    session.save()?;
+    assert!(super::history_reload_recovery_snapshot(id, None).is_none());
+    session.record_replay_display_message("system", None, crate::mobile_sync::AUTO_ACCOUNT_ENABLED);
+    session.save()?;
+    assert!(super::history_reload_recovery_snapshot(id, None).is_none());
+    session.add_message(
+        crate::message::Role::User,
+        vec![crate::message::ContentBlock::Text {
+            text: "A new, explicitly requested turn".into(),
+            cache_control: None,
+        }],
+    );
+    session.save()?;
+    assert!(super::history_reload_recovery_snapshot(id, None).is_some());
+    Ok(())
+}
+
+#[test]
+fn history_reload_respects_committed_quota_stop_after_tool_results() -> Result<()> {
+    use crate::message::{ContentBlock, Message, Role};
+    use crate::session::{Session, SessionStatus};
+    let _lock = crate::storage::lock_test_env();
+    let home = tempfile::TempDir::new()?;
+    let runtime = tempfile::TempDir::new()?;
+    let _guard = ReloadHistoryEnvGuard::new(home.path(), runtime.path());
+    let id = "session_quota_after_tool";
+    write_pending_user_session(id, SessionStatus::Active)?;
+    crate::server::write_reload_state(
+        "reload-after-tool",
+        "test-hash",
+        crate::server::ReloadPhase::SocketReady,
+        Some(id.into()),
+    );
+    let mut session = Session::load(id)?;
+    session.add_message(
+        Role::User,
+        vec![ContentBlock::ToolResult {
+            tool_use_id: "clock".into(),
+            content: "08:14".into(),
+            is_error: None,
+        }],
+    );
+    session.record_replay_display_message("error", None, "unrelated diagnostic");
+    session.save()?;
+    assert!(super::history_reload_recovery_snapshot(id, None).is_some());
+    session.record_replay_display_message(
+        "error",
+        None,
+        concat!(
+            "turn failed (409 Conflict): turn execution or persistence failed: ",
+            "hosted turn not replayable: selected serverless account has exhausted its usage quota"
+        ),
+    );
+    session.save()?;
+    assert!(super::history_reload_recovery_snapshot(id, None).is_none());
+    session.add_message(Role::User, Message::user("Keep going.").content);
+    session.save()?;
+    assert!(super::history_reload_recovery_snapshot(id, None).is_some());
+    Ok(())
 }
 
 #[test]

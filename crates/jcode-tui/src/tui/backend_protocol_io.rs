@@ -3,6 +3,31 @@
 use super::*;
 
 impl RemoteConnection {
+    /// A runtime directory can contain many daemons. A reload marker only
+    /// applies to this connection when it belongs to the actual socket peer.
+    pub(crate) fn local_peer_pid(&self) -> Option<u32> {
+        #[cfg(unix)]
+        {
+            let peer = match self.reader.get_ref().as_ref().peer_cred() {
+                Ok(peer) => peer,
+                Err(err) => {
+                    crate::logging::warn(&format!("Cannot identify local daemon peer: {err}"));
+                    return None;
+                }
+            };
+            let pid = peer.pid()?;
+            match u32::try_from(pid) {
+                Ok(pid) if pid != 0 => Some(pid),
+                _ => {
+                    crate::logging::warn(&format!("Invalid local daemon peer PID: {pid}"));
+                    None
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        None
+    }
+
     /// Split off the next complete newline-delimited line (without the trailing
     /// `\n`) from the persistent read buffer, leaving any partial remainder in
     /// place for the next read.
@@ -158,6 +183,9 @@ impl RemoteConnection {
     /// protocol line" warnings, the real `History` was discarded, and the
     /// session stayed stuck on "loading session…" until a manual `/restart`.
     pub async fn next_event(&mut self) -> RemoteRead {
+        if let Some(event) = self.bootstrap_events.pop_front() {
+            return RemoteRead::Event(*event);
+        }
         let mut stray_lines = 0usize;
         loop {
             // Serve any complete line already buffered before touching the
@@ -230,6 +258,11 @@ impl RemoteConnection {
         request: Request,
         interrupt_trigger: Option<&str>,
     ) -> Result<()> {
+        if let Request::Message { images, .. } | Request::SoftInterrupt { images, .. } = &request
+            && let Some(reason) = self.video_send_error(images)
+        {
+            anyhow::bail!(reason);
+        }
         let control_id = match &request {
             Request::Subscribe { id, .. }
             | Request::GetHistory { id }

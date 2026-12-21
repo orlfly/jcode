@@ -164,7 +164,8 @@ pub struct RemoteConnection {
     cloud_authority: Option<std::sync::Weak<std::sync::atomic::AtomicBool>>,
     screen_feed: Option<screen::ScreenFeed>,
     pub(crate) jarvis_tools_configured: bool,
-    pub(crate) local_tools_request: Option<u64>,
+    // Remember the submitted mode, not the possibly changed preference at ack time.
+    pub(crate) local_tools_request: Option<(u64, bool)>,
     cloud_callbacks: Vec<tokio::task::AbortHandle>,
     client_instance_id: Option<String>,
     next_request_id: u64,
@@ -178,6 +179,8 @@ pub struct RemoteConnection {
     /// `next_event` calls so a future cancelled by a `tokio::select!` peer
     /// branch never loses partially-read bytes.
     read_buffer: Vec<u8>,
+    /// History and other bootstrap events read while confirming a CLI pin.
+    bootstrap_events: std::collections::VecDeque<Box<ServerEvent>>,
     /// First byte in `read_buffer` that has not yet been checked for a newline.
     ///
     /// Large History events can be tens of megabytes and arrive over thousands
@@ -191,6 +194,8 @@ pub struct RemoteConnection {
     /// The connected server accepts `Request::ClientFocus`. Learned from its
     /// Pong, so an older server is never sent a request it would reject.
     server_accepts_focus: bool,
+    /// A hot-reloaded composer can still be talking to an image-only daemon.
+    server_accepts_video: Option<bool>,
     /// Last (focused, hidden) state reported to this server, if any.
     reported_focus: Option<(bool, bool)>,
     last_account_usage_poll: Option<Instant>,
@@ -232,8 +237,8 @@ const ACCOUNT_USAGE_POLL: Duration = Duration::from_secs(30);
 const ACCOUNT_USAGE_POLL_UNFOCUSED: Duration = Duration::from_secs(300);
 
 pub(crate) trait RemoteEventState {
-    fn finish_local_tools_request(&mut self, _id: u64, _accepted: bool) -> bool {
-        false
+    fn finish_local_tools_request(&mut self, _id: u64, _accepted: bool) -> Option<bool> {
+        None
     }
     /// Replay has no outstanding control requests. Live connections track IDs.
     fn finish_runtime_command(&mut self, _id: u64) -> bool {
@@ -245,6 +250,8 @@ pub(crate) trait RemoteEventState {
     fn get_tool_input(&self, id: &str) -> serde_json::Value;
     fn handle_tool_exec(&mut self, id: &str, name: &str);
     fn handle_tool_done(&mut self, id: &str, name: &str, output: &str) -> String;
+    /// Drop just this call's state without reading files or rendering a local diff.
+    fn discard_tool(&mut self, id: &str);
     // Replays deliberately do not use wall-clock time: playback speed is arbitrary.
     fn take_tool_duration(&mut self, _id: &str) -> Option<f32> {
         None
@@ -269,43 +276,6 @@ mod auth;
 mod cloud;
 
 impl RemoteConnection {
-    async fn verify_ssh_ready(&mut self, deadline: Duration) -> Result<()> {
-        let id = self.next_request_id;
-        self.next_request_id += 1;
-        tokio::time::timeout(deadline, async {
-            self.send_request(Request::Ping { id }).await?;
-            // Before Subscribe, only our Pong is valid. Bound the frame and
-            // preserve bytes buffered after its newline for the event reader.
-            let mut frame = Vec::new();
-            loop {
-                let available = self.reader.fill_buf().await?;
-                if available.is_empty() {
-                    anyhow::bail!("SSH transport closed before the remote daemon was ready");
-                }
-                let newline = available.iter().position(|byte| *byte == b'\n');
-                let count = newline.map_or(available.len(), |index| index + 1);
-                if frame.len() + count > 8192 {
-                    anyhow::bail!("SSH readiness reply exceeds 8192 bytes");
-                }
-                frame.extend_from_slice(&available[..count]);
-                self.reader.consume(count);
-                if newline.is_some() {
-                    break;
-                }
-            }
-            match serde_json::from_slice::<ServerEvent>(&frame)? {
-                ServerEvent::Pong {
-                    id: reply_id,
-                    native_ssh_protocol: Some(1),
-                    ..
-                } if reply_id == id => Ok(()),
-                _ => anyhow::bail!("invalid SSH daemon readiness reply"),
-            }
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("SSH daemon readiness timed out"))?
-    }
-
     /// Connect to the server
     pub async fn connect() -> Result<Self> {
         Self::connect_with_session(None, None, false, None, false, None).await
@@ -366,11 +336,13 @@ impl RemoteConnection {
             request_timings: Default::default(),
             tool_diff: RemoteDiffTracker::default(),
             read_buffer: Vec::new(),
+            bootstrap_events: Default::default(),
             read_buffer_scan_start: 0,
             #[cfg(test)]
             protocol_bytes_scanned: 0,
             has_loaded_history: false,
             server_accepts_focus: false,
+            server_accepts_video: None,
             reported_focus: None,
             last_account_usage_poll: None,
             call_output_tokens_seen: 0,
@@ -408,6 +380,7 @@ impl RemoteConnection {
             working_dir,
             selfdev,
             target_session_id: resume_target.clone(),
+            require_live: false,
             client_instance_id: conn.client_instance_id.clone(),
             client_has_local_history: client_has_local_history && !super::is_ssh_remote(),
             history_base: subscribe_history_base(history_base, super::is_ssh_remote()),
@@ -787,12 +760,36 @@ impl RemoteConnection {
     /// Record the capability list from a Pong. Stream keepalive Pongs carry
     /// none and must not clear what the server already advertised.
     pub fn note_server_capabilities(&mut self, capabilities: &[String]) {
+        if !capabilities.is_empty() {
+            self.server_accepts_video = Some(
+                capabilities
+                    .iter()
+                    .any(|capability| capability == crate::protocol::VIDEO_INPUT_CAPABILITY),
+            );
+        }
         if capabilities
             .iter()
             .any(|capability| capability == crate::protocol::CLIENT_FOCUS_CAPABILITY)
         {
             self.server_accepts_focus = true;
         }
+    }
+
+    pub(crate) fn video_send_error(&self, images: &[(String, String)]) -> Option<&'static str> {
+        if self.server_accepts_video == Some(true)
+            || !images.iter().any(|(mime, _)| mime.starts_with("video/"))
+        {
+            return None;
+        }
+        Some(if self.server_accepts_video.is_none() {
+            "Waiting for the Jcode server to confirm video support. Try again once connected."
+        } else {
+            "This Jcode server cannot receive video. Update it and reconnect, or run /server-reload."
+        })
+    }
+
+    pub(crate) fn video_capability_pending(&self) -> bool {
+        self.server_accepts_video.is_none()
     }
 
     /// Tell the server whether this window has focus, and whether an
@@ -969,15 +966,67 @@ impl RemoteConnection {
         Ok(id)
     }
 
+    /// A successful write does not imply the session accepted --model. The
+    /// server may even defer that mutation while a resumed agent is busy.
+    /// Fail closed before dispatching any startup work on a different route.
+    pub(crate) async fn confirm_initial_model(&mut self, model: &str) -> Result<()> {
+        let request = self.set_model(model).await?;
+        let mut events = std::collections::VecDeque::new();
+        loop {
+            let event = match self.next_event().await {
+                RemoteRead::Event(event) => event,
+                RemoteRead::Disconnected(reason) => {
+                    anyhow::bail!("Disconnected before confirming --model '{model}': {reason:?}")
+                }
+            };
+            let confirmed = match &event {
+                ServerEvent::ModelChanged {
+                    id,
+                    error: Some(error),
+                    ..
+                }
+                | ServerEvent::Error {
+                    id, message: error, ..
+                } if *id == request => {
+                    anyhow::bail!("Failed to select --model '{model}': {error}")
+                }
+                ServerEvent::ModelChanged {
+                    id, error: None, ..
+                } => *id == request,
+                _ => false,
+            };
+            // Replay through normal event handling, including the matching
+            // ModelChanged, rather than dropping history or unscoped updates.
+            events.push_back(Box::new(event));
+            if confirmed {
+                self.bootstrap_events = events;
+                return Ok(());
+            }
+            anyhow::ensure!(
+                events.len() < 1024,
+                "Too many events before confirming --model '{model}'"
+            );
+        }
+    }
+
     pub async fn set_route_selection(
         &mut self,
         selection: crate::provider::RouteSelection,
+    ) -> Result<u64> {
+        self.set_route_selection_with_retry(selection, false).await
+    }
+
+    pub(super) async fn set_route_selection_with_retry(
+        &mut self,
+        selection: crate::provider::RouteSelection,
+        retry_failed_input: bool,
     ) -> Result<u64> {
         let id = self.next_request_id;
         let request = Request::SetRoute {
             id,
             selection,
             automatic_failover: false,
+            retry_failed_input,
         };
         self.next_request_id += 1;
         self.send_request(request).await?;
@@ -995,6 +1044,7 @@ impl RemoteConnection {
             id,
             selection,
             automatic_failover: true,
+            retry_failed_input: false,
         })
         .await?;
         Ok(id)
@@ -1338,11 +1388,13 @@ impl RemoteConnection {
             request_timings: Default::default(),
             tool_diff: RemoteDiffTracker::default(),
             read_buffer: Vec::new(),
+            bootstrap_events: Default::default(),
             read_buffer_scan_start: 0,
             #[cfg(test)]
             protocol_bytes_scanned: 0,
             has_loaded_history: false,
             server_accepts_focus: false,
+            server_accepts_video: None,
             reported_focus: None,
             last_account_usage_poll: None,
             call_output_tokens_seen: 0,

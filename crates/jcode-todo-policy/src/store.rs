@@ -52,7 +52,9 @@ pub fn todo_file_path(home: &Path, session_id: &str, file: TodoFile) -> PathBuf 
 
 /// Cancellation history is stored separately from the active plan.
 mod cancellation;
-pub use cancellation::{TodoCancellation, append_cancellations, load_cancellations};
+pub use cancellation::{
+    TodoCancellation, append_cancellations, load_cancellations, path as cancellation_path,
+};
 
 /// Persisted long-session review clock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -186,7 +188,6 @@ fn load_snapshot_with_background_dir(
         long_session_review_due: review.is_some_and(|state| state.is_due(chrono::Utc::now())),
         running_background_tasks,
         running_workers: Vec::new(),
-        sync_wait: None,
     }
 }
 

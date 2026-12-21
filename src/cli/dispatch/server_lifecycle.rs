@@ -1,4 +1,33 @@
 use super::*;
+use crate::serverless_client::daemon_pool;
+
+/// A serverless API endpoint must never poll the local daemon spawner.
+#[cfg(unix)]
+pub(super) async fn prepare_api_daemon(
+    serverless: bool,
+    ready: impl std::future::Future<Output = bool>,
+    spawn_local: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    if serverless {
+        if !ready.await {
+            anyhow::bail!(
+                "api: serverless daemon is unavailable, refusing to start a local daemon"
+            );
+        }
+        return Ok(());
+    }
+    tokio::time::timeout(std::time::Duration::from_secs(30), spawn_local)
+        .await
+        .context("api --stdio: timed out starting the jcode server")?
+}
+
+pub(super) async fn await_serverless_startup(
+    startup: impl std::future::Future<Output = Result<()>>,
+) -> Result<()> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), startup)
+        .await
+        .context("serverless: timed out preparing the gateway runtime")?
+}
 
 pub(crate) async fn server_is_running() -> bool {
     server_is_running_at(&server::socket_path()).await
@@ -89,18 +118,15 @@ pub(super) async fn server_is_running_at(path: &std::path::Path) -> bool {
     server::has_live_listener(path).await || server::is_server_ready(path).await
 }
 
-#[cfg(unix)]
 pub(super) fn spawn_lock_path(socket_path: &std::path::Path) -> std::path::PathBuf {
     std::path::PathBuf::from(format!("{}.spawning", socket_path.display()))
 }
 
-#[cfg(unix)]
 pub(super) struct SpawnLockGuard {
     _file: std::fs::File,
     path: std::path::PathBuf,
 }
 
-#[cfg(unix)]
 impl Drop for SpawnLockGuard {
     fn drop(&mut self) {
         if let Err(error) = std::fs::remove_file(&self.path)
@@ -114,10 +140,8 @@ impl Drop for SpawnLockGuard {
     }
 }
 
-#[cfg(unix)]
 pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<SpawnLockGuard>> {
     use std::fs::OpenOptions;
-    use std::os::fd::AsRawFd;
 
     // The client acquires this lock before the daemon creates its socket directory.
     if let Some(parent) = path
@@ -136,23 +160,19 @@ pub(super) fn try_acquire_spawn_lock(path: &std::path::Path) -> Result<Option<Sp
         .write(true)
         .truncate(false)
         .open(path)?;
-    let fd = file.as_raw_fd();
-    // SAFETY: `fd` belongs to `file`, which stays open for this call and then moves
-    // into the guard. flock only takes an advisory lock and touches no memory.
-    let ret = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
-    if ret == 0 {
-        Ok(Some(SpawnLockGuard {
+    match file.try_lock() {
+        Ok(()) => Ok(Some(SpawnLockGuard {
             _file: file,
             path: path.to_path_buf(),
-        }))
-    } else {
-        Ok(None)
+        })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }
 
-#[cfg(unix)]
 pub(super) async fn acquire_spawn_lock_or_wait(
     socket_path: &std::path::Path,
+    announce: bool,
 ) -> Result<Option<SpawnLockGuard>> {
     let lock_path = spawn_lock_path(socket_path);
     let wait_start = std::time::Instant::now();
@@ -168,7 +188,7 @@ pub(super) async fn acquire_spawn_lock_or_wait(
             return Ok(None);
         }
 
-        if !announced_wait {
+        if announce && !announced_wait {
             output::stderr_info("Another client is starting the server, waiting...");
             announced_wait = true;
         }
@@ -279,10 +299,21 @@ pub(crate) enum ServerLifetime {
     /// clients.
     #[default]
     Shared,
-    /// A server owned by this process: `jcode serve --temporary-server
-    /// --owner-pid <pid>` self-destructs once the owner exits, so a one-shot
-    /// run leaves no daemon behind.
-    OwnedByThisProcess,
+    /// Account-scoped relay. Retains its grant, never its first client's PID.
+    ServerlessPool,
+    /// The originating process may differ from the client doing a reconnect.
+    OwnedBy(u32),
+}
+
+impl ServerLifetime {
+    pub(super) fn on_socket(self, socket: &std::path::Path) -> Self {
+        if daemon_pool::is_pool_path(socket) {
+            return Self::ServerlessPool;
+        }
+        server::per_run_server_owner(socket)
+            .map(Self::OwnedBy)
+            .unwrap_or(self)
+    }
 }
 
 pub(super) async fn spawn_server_with_executable(
@@ -336,8 +367,8 @@ pub(crate) async fn spawn_owned_server_with_announce(
         provider_choice,
         model,
         provider_profile,
-        Some(std::env::current_exe().context("Cannot locate executable for owned server")?),
-        ServerLifetime::OwnedByThisProcess,
+        None,
+        ServerLifetime::OwnedBy(std::process::id()),
         announce,
     )
     .await
@@ -385,10 +416,12 @@ pub(super) fn register_on_demand_server_spawner_for_run(
 ///
 /// Split out so the contract with `Command::Serve` is testable without
 /// starting a process.
-pub(super) fn serve_subcommand_args(lifetime: ServerLifetime, owner_pid: u32) -> Vec<String> {
+pub(super) fn serve_subcommand_args(lifetime: ServerLifetime) -> Vec<String> {
     let mut args = vec!["serve".to_string()];
-    if lifetime == ServerLifetime::OwnedByThisProcess {
+    if lifetime != ServerLifetime::Shared {
         args.push("--temporary-server".to_string());
+    }
+    if let ServerLifetime::OwnedBy(owner_pid) = lifetime {
         args.push("--owner-pid".to_string());
         args.push(owner_pid.to_string());
     }
@@ -409,6 +442,11 @@ pub(super) async fn spawn_server_with_lifetime(
         return Ok(());
     }
 
+    // Both TUI recovery paths call the default spawner, and another attached
+    // client can get here first. The socket's explicit owner wins over either
+    // caller's default, including on-demand tools from a secondary `run`.
+    let lifetime = lifetime.on_socket(&socket_path);
+
     // The reload marker describes the shared daemon's handoff. An owned server
     // has no predecessor to wait for, and waiting on a marker written by the
     // shared daemon would stall this run for the handoff timeout.
@@ -419,8 +457,15 @@ pub(super) async fn spawn_server_with_lifetime(
         return Ok(());
     }
 
-    #[cfg(unix)]
-    let _spawn_lock = acquire_spawn_lock_or_wait(&socket_path).await?;
+    let _spawn_lock = if cfg!(unix) || lifetime == ServerLifetime::ServerlessPool {
+        let Some(lock) = acquire_spawn_lock_or_wait(&socket_path, announce).await? else {
+            startup_profile::mark("server_ready");
+            return Ok(());
+        };
+        Some(lock)
+    } else {
+        None
+    };
 
     if server_is_running_at(&socket_path).await {
         startup_profile::mark("server_ready");
@@ -435,7 +480,8 @@ pub(super) async fn spawn_server_with_lifetime(
     startup_profile::mark("server_spawn_start");
     let notice = match lifetime {
         ServerLifetime::Shared => "Starting server...".to_string(),
-        ServerLifetime::OwnedByThisProcess => format!(
+        ServerLifetime::ServerlessPool => "Starting shared serverless daemon...".to_string(),
+        ServerLifetime::OwnedBy(_) => format!(
             "Starting a temporary server on {} for this run...",
             socket_path.display()
         ),
@@ -446,24 +492,21 @@ pub(super) async fn spawn_server_with_lifetime(
         crate::logging::info(&notice);
     }
     let client_requested_selfdev = selfdev::client_selfdev_requested();
-    let exe = executable
-        .or_else(|| {
-            build::shared_server_update_candidate(client_requested_selfdev).map(|(path, _)| path)
-        })
-        .map(Ok)
-        .unwrap_or_else(std::env::current_exe)
-        .context("Could not determine executable path for server spawn")?;
-    // Inherit the in-process env overlay (`jcode_env::set_var`), e.g. the
-    // serverless grant an owned server needs to reach the gateway.
+    let exe = match lifetime {
+        ServerLifetime::OwnedBy(_) | ServerLifetime::ServerlessPool => std::env::current_exe(),
+        ServerLifetime::Shared => executable
+            .or_else(|| {
+                build::shared_server_update_candidate(client_requested_selfdev)
+                    .map(|(path, _)| path)
+            })
+            .map(Ok)
+            .unwrap_or_else(std::env::current_exe),
+    }
+    .context("Could not determine executable path for server spawn")?;
+    // Use the overlay, including the grant installed by background startup.
     let mut cmd = jcode_env::command(&exe);
     cmd.env_remove(selfdev::CLIENT_SELFDEV_ENV);
-    // The shared daemon outlives whichever client happened to start it, and it
-    // is the process that creates sessions — so a serverless client's inherited
-    // `JCODE_SERVERLESS_*` would pin *every* later session on that daemon to
-    // serverless, including ones that asked for `--no-serverless`. An owned
-    // server is different: a serverless run spawns it on its own per-pid socket
-    // and it needs the grant to reach the gateway, so only the shared daemon is
-    // sanitised.
+    // Only the ordinary local daemon must be stripped of hosted state.
     if lifetime == ServerLifetime::Shared {
         for key in crate::serverless_client::SERVERLESS_SESSION_ENV {
             cmd.env_remove(key);
@@ -472,7 +515,14 @@ pub(super) async fn spawn_server_with_lifetime(
     if client_requested_selfdev {
         cmd.env("JCODE_DEBUG_CONTROL", "1");
     }
-    cmd.arg("--provider").arg(provider_choice.as_arg_value());
+    if lifetime == ServerLifetime::ServerlessPool {
+        cmd.env_remove("JCODE_SERVER_OWNER_PID")
+            .env_remove("JCODE_PER_RUN_SERVER_OWNER_PID")
+            .arg("--provider")
+            .arg(daemon_pool::launch_provider(&socket_path)?);
+    } else {
+        cmd.arg("--provider").arg(provider_choice.as_arg_value());
+    }
     // The interactive TUI owns first-run onboarding/login. Let the spawned
     // server boot with a deferred (credential-less) provider when nothing is
     // configured yet, instead of bailing; the TUI activates a provider via the
@@ -481,10 +531,12 @@ pub(super) async fn spawn_server_with_lifetime(
     if let Some(provider_profile) = provider_profile {
         cmd.arg("--provider-profile").arg(provider_profile);
     }
-    if let Some(model) = model {
+    if let Some(model) = model
+        && lifetime != ServerLifetime::ServerlessPool
+    {
         cmd.arg("--model").arg(model);
     }
-    cmd.args(serve_subcommand_args(lifetime, std::process::id()));
+    cmd.args(serve_subcommand_args(lifetime));
     cmd.stdout(Stdio::null()).stderr(Stdio::piped());
 
     #[cfg(unix)]

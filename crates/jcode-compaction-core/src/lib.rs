@@ -369,6 +369,7 @@ pub fn build_compaction_conversation_text(
                 | ContentBlock::OpenAIReasoning { .. }
                 | ContentBlock::ToolReference { .. } => {}
                 ContentBlock::Image { .. } => conversation_text.push_str("[Image]\n"),
+                ContentBlock::Video { .. } => conversation_text.push_str("[Video]\n"),
                 ContentBlock::OpenAICompaction { .. } => {
                     conversation_text.push_str("[OpenAI native compaction]\n")
                 }
@@ -501,7 +502,9 @@ pub fn content_char_count(content: &[ContentBlock]) -> usize {
             // payload length. See IMAGE_TOKEN_COST: counting base64 length here
             // overestimates context by ~100x and triggers spurious repeated
             // compactions.
-            ContentBlock::Image { .. } => IMAGE_TOKEN_COST * CHARS_PER_TOKEN,
+            ContentBlock::Image { .. } | ContentBlock::Video { .. } => {
+                IMAGE_TOKEN_COST * CHARS_PER_TOKEN
+            }
             ContentBlock::OpenAICompaction { .. } => OPENAI_COMPACTION_TOKEN_COST * CHARS_PER_TOKEN,
             // The provider expands a reference into the full definition, but
             // that definition is already accounted for by the tool catalog.
@@ -550,27 +553,30 @@ pub fn effective_context_tokens_from_usage(
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
 ) -> u64 {
-    let cache_read = cache_read_input_tokens.unwrap_or(0);
-    let cache_creation = cache_creation_input_tokens.unwrap_or(0);
-    let provider_name = provider_name.to_lowercase();
+    jcode_message_types::cache::PromptUsage::new(
+        provider_name,
+        input_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+    )
+    .context()
+}
 
-    // OpenAI cache writes, like reads, are subsets of the inclusive input count.
-    if provider_name.contains("openai") || provider_name.contains("codex") {
-        return input_tokens;
-    }
-
-    let split_cache_accounting = provider_name.contains("anthropic")
-        || provider_name.contains("claude")
-        || cache_creation > 0
-        || cache_read > input_tokens;
-
-    if split_cache_accounting {
-        input_tokens
-            .saturating_add(cache_read)
-            .saturating_add(cache_creation)
-    } else {
-        input_tokens
-    }
+/// Accounting needs a valid full prompt, not the saturated context gauge.
+/// In particular a cache subset larger than an inclusive prompt is invalid.
+pub fn checked_prompt_tokens(
+    provider_name: &str,
+    input_tokens: u64,
+    cache_read_input_tokens: Option<u64>,
+    cache_creation_input_tokens: Option<u64>,
+) -> Option<u64> {
+    jcode_message_types::cache::PromptUsage::new(
+        provider_name,
+        input_tokens,
+        cache_read_input_tokens,
+        cache_creation_input_tokens,
+    )
+    .checked_tokens()
 }
 
 /// Previously reusable cache boundary, not the full context size. With split
@@ -582,23 +588,13 @@ pub fn reusable_cache_tokens_from_usage(
     cache_read_input_tokens: Option<u64>,
     cache_creation_input_tokens: Option<u64>,
 ) -> u64 {
-    let effective = effective_context_tokens_from_usage(
+    jcode_message_types::cache::PromptUsage::new(
         provider_name,
         input_tokens,
         cache_read_input_tokens,
         cache_creation_input_tokens,
-    );
-    let provider = provider_name.to_lowercase();
-    if provider.contains("openai") || provider.contains("codex") {
-        return input_tokens;
-    }
-    if provider.contains("anthropic") || provider.contains("claude") || effective > input_tokens {
-        cache_read_input_tokens
-            .unwrap_or(0)
-            .saturating_add(cache_creation_input_tokens.unwrap_or(0))
-    } else {
-        input_tokens
-    }
+    )
+    .reusable()
 }
 
 pub fn estimate_compaction_tokens_from_chars(total_chars: usize, token_budget: usize) -> usize {
@@ -661,6 +657,48 @@ pub fn semantic_cache_key(text: &str) -> u64 {
     hasher.finish()
 }
 
+/// A local checkpoint does not imply that the provider rejected a request.
+#[derive(Clone, Copy, Debug)]
+pub enum LocalCompactionReason {
+    Manual,
+    Threshold,
+    Critical,
+    ContextOverflow,
+}
+
+pub fn build_local_summary_text(
+    existing_summary: Option<&str>,
+    dropped_messages: &[Message],
+    reason: LocalCompactionReason,
+    pre_tokens: u64,
+    token_budget: usize,
+) -> String {
+    let count = dropped_messages.len();
+    let noun = if count == 1 { "message" } else { "messages" };
+    let notice = match reason {
+        LocalCompactionReason::Manual => format!(
+            "Manual checkpoint: the active context omits {count} earlier {noun}. The full transcript is retained."
+        ),
+        LocalCompactionReason::Threshold => format!(
+            "To make room for the next turn, the active context omits {count} earlier {noun}. The full transcript is retained."
+        ),
+        LocalCompactionReason::Critical => format!(
+            "**[Emergency compaction]**: Context usage reached the critical threshold (~{}k tokens). The active context omits {count} earlier {noun}.",
+            pre_tokens / 1000,
+        ),
+        LocalCompactionReason::ContextOverflow => {
+            return build_emergency_summary_text(
+                existing_summary,
+                count,
+                pre_tokens,
+                token_budget,
+                dropped_messages,
+            );
+        }
+    };
+    summary_with_hints(existing_summary, notice, dropped_messages)
+}
+
 pub fn build_emergency_summary_text(
     existing_summary: Option<&str>,
     dropped_count: usize,
@@ -668,22 +706,6 @@ pub fn build_emergency_summary_text(
     token_budget: usize,
     dropped_messages: &[Message],
 ) -> String {
-    let mut summary_parts: Vec<String> = Vec::new();
-
-    // Strip any prior `[Emergency compaction]` segments from the existing
-    // summary so repeated hard compactions don't append another marker each
-    // time and grow the summary without bound. Anything before the first
-    // emergency marker (e.g. an earlier proactive/semantic summary) is
-    // preserved verbatim; only the accumulated emergency noise is discarded.
-    if let Some(existing) = existing_summary
-        && !existing.is_empty()
-    {
-        let stripped = strip_prior_emergency_segments(existing);
-        if !stripped.is_empty() {
-            summary_parts.push(stripped.to_string());
-        }
-    }
-
     let reason = if pre_tokens >= token_budget as u64 {
         format!(
             "The conversation had ~{}k tokens which exceeded the {}k limit.",
@@ -696,15 +718,38 @@ pub fn build_emergency_summary_text(
             pre_tokens / 1000,
         )
     };
-    summary_parts.push(format!(
+    let notice = format!(
         "**[Emergency compaction]**: {} messages were dropped to recover from context overflow. {}",
         dropped_count, reason,
-    ));
+    );
+    summary_with_hints(existing_summary, notice, dropped_messages)
+}
+
+fn summary_with_hints(
+    existing_summary: Option<&str>,
+    notice: String,
+    dropped_messages: &[Message],
+) -> String {
+    let mut summary_parts = Vec::new();
+    if let Some(existing) = existing_summary
+        && !existing.is_empty()
+    {
+        // Strip any prior `[Emergency compaction]` segments from the existing
+        // summary so repeated hard compactions don't append another marker each
+        // time and grow the summary without bound. Anything before the first
+        // emergency marker (e.g. an earlier proactive/semantic summary) is
+        // preserved verbatim; only emergency noise is discarded.
+        let stripped = strip_prior_emergency_segments(existing);
+        if !stripped.is_empty() {
+            summary_parts.push(stripped.to_string());
+        }
+    }
+    summary_parts.push(notice);
 
     let mut file_mentions = Vec::new();
     let mut tool_names = HashSet::new();
     for msg in dropped_messages {
-        collect_emergency_summary_hints(msg, &mut tool_names, &mut file_mentions);
+        collect_summary_hints(msg, &mut tool_names, &mut file_mentions);
     }
 
     if !tool_names.is_empty() {
@@ -739,7 +784,7 @@ fn strip_prior_emergency_segments(text: &str) -> &str {
     }
 }
 
-fn collect_emergency_summary_hints(
+fn collect_summary_hints(
     msg: &Message,
     tool_names: &mut HashSet<String>,
     file_mentions: &mut Vec<String>,
