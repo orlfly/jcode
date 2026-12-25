@@ -20,7 +20,7 @@ Three storage layers cooperate:
 
 ## The v2 ontology
 
-Types: `env_fact` (14-day TTL), `contract`, `process_rule`, `observation`
+Types: `env_fact` (30-day TTL), `contract`, `process_rule`, `observation`
 (90-day TTL, the residual bucket), `preference`, `entity`, `correction`,
 plus `goal:...` / `skill:...` **link nodes**, which are indexes of external
 artifacts, not memories: they skip write reconciliation, TTL GC and clustering,
@@ -51,6 +51,11 @@ Threshold `L1_MIN_SCORE = 0.34`, top `L1_MAX_RESULTS = 3`.
 Used when the judged path is unavailable (`agents.memory_l1_recall`, default
 true). It needs no credentials, no LLM and no embedder.
 
+Automatic L1 excludes artifact link nodes (`goal:` and `skill:`) and their
+derived `::step:` / `::code:` parts. Skills stay reachable through one bounded
+`# Available Skill` pointer appended by `l1_relevance_result`, and through
+explicit search, but they no longer occupy the three memory slots.
+
 Retrieval eligibility is defined by `MemoryEntry::is_retrievable_now()`:
 `active == true`, `lifecycle.status == active`, not `deprecated`, and inside the
 effective window. L1, graph ranking, JEV candidate collection, injection and
@@ -79,6 +84,11 @@ Read feedback: every actually-injected memory gets `access_count += 1`
 (`record_retrievals`, detached task). This feeds TTL refresh
 (`touch()`), confidence decay with access boost, and the ranking prior.
 
+Recall composition is measured with
+`python3 scripts/memory_recall_report.py [--days 7] [--json]`. It classifies
+injected slot ids into real memories, skill roots, skill parts and goal
+pointers, and prints only counts and ids, never stored memory bodies.
+
 ## Write path (how a conversation becomes memory)
 
 Triggered per fresh user turn into the async coordinator and at **session
@@ -103,7 +113,10 @@ finalize maintenance runs even without any LLM:
 ### Maintenance at finalize
 
 - **TTL GC** (`gc_expired_memories`): archive instances whose type TTL elapsed
-  since `updated_at`. `touch()` on injection restarts the clock.
+  since `updated_at`. `touch()` on injection restarts the clock. Expired
+  instances cited by an installed skill's `declared_evidence` /
+  `resolved_evidence` are retained, so a skill's evidence board cannot shrink
+  silently while the skill still looks valid.
 - **Local reclassify** (`reclassify_project_store(apply=true)`): deterministic
   classifier for residual rows (procedures → contracts → env facts).
 - **Skill distillation** (`distill_skill_evidence`, once per day per machine):
@@ -130,7 +143,9 @@ Both halves are implemented:
   overwrites an installed skill.
 - **Invocation loopback** (`record_skill_invocation`): every skill run records
   `id = skill-invocation:<name>` with `ExtractionMethod::SkillInvocation`
-  (authority rank 3), idempotent per skill.
+  (authority rank 3), idempotent per skill. Starting a skill also touches the
+  evidence rows that justified it, keeping the action side of the loop from
+  ageing out the knowledge side.
 
 ## Storage layout
 
@@ -192,7 +207,9 @@ policy before mutating a graph:
   status loss, and authoritative contradictions require confirmation.
   Rejected or parked writes leave the old value active.
 - Extraction batches that would change more than five rows, or more than 20%
-  of an active category, are parked with a G4 `BatchChange` gate. This is a
+  of an active category, are parked with a G4 `BatchChange` gate. G4 applies to
+  mutations of existing rows (`supersede`, `contradict`, `reinforce`), not to
+  additive `insert` or `relate`, which cannot destroy data. This is a
   category-level diff today, not a per-property comparison.
 - Review items live in `<jcode_dir>/memory/reviews/pending.jsonl`; resolve
   them with `jcode memory review list|accept|reject|defer`. Accepting a
@@ -202,16 +219,19 @@ policy before mutating a graph:
   `jcode memory review triage [--json]` groups the pending queue by action,
   gate and project without dumping every item.
   `jcode memory review accept-batch --actions reinforce,relate --max N
-  [--project PATH] [--apply]` dry-runs by default and skips items whose target
-  disappeared or whose new id already exists; it never overwrites an existing
-  memory. `jcode memory review prune-stale [--apply]` rejects only those
-  already-applied or missing-target items and changes no memory graph.
+  [--min-confidence 0.8] [--min-similarity 0.4] [--project PATH] [--apply]`
+  dry-runs by default and skips items whose target disappeared or whose new id
+  already exists; it never overwrites an existing memory.
+  `jcode memory review prune-stale [--apply]` rejects only those already-applied
+  or missing-target items and changes no memory graph.
 - `jcode memory health` reports type distribution, contradictions, duplicate
   subjects, missing provenance/locators, review backlog and extraction source
   health. `jcode memory source status|resume` controls the extraction pause.
-  A confidence pause requires two consecutive degraded batches, so one
-  low-confidence transcript does not stop extraction. The `memory` tool exposes
-  the same recovery as `{"action":"health","extraction_action":"resume"}`.
+  A confidence pause requires two consecutive degraded non-empty batches, so
+  neither one low-confidence transcript nor an empty transcript stops
+  extraction. A paused source probes again after six hours, and a successful
+  non-empty batch clears the pause. The `memory` tool exposes the same manual
+  recovery as `{"action":"health","extraction_action":"resume"}`.
 - `jcode memory links discover` reports conservative `relates_to` candidates
   from exact `subject_key` matches and shared-tag Jaccard. It is dry-run by
   default and writes only with `--apply`, capped at three new links per memory

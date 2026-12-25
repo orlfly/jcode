@@ -126,7 +126,7 @@ pub struct Ontology {
 
 | 类型 | TTL | base_score | half_life | 说明 |
 |---|---:|---:|---:|---|
-| `env_fact` | 14 天 | 8 | 7 天 | 只对某机器/工作区成立的易腐事实 |
+| `env_fact` | 30 天 | 8 | 7 天 | 只对某机器/工作区成立的易腐事实 |
 | `contract` | 无 | 40 | 180 天 | API、字段、枚举、payload 等接口契约 |
 | `process_rule` | 无 | 45 | 365 天 | must/never/正确做法等工作流知识 |
 | `observation` | 90 天 | 20 | 45 天 | 低权威残差桶 |
@@ -134,7 +134,9 @@ pub struct Ontology {
 | `entity` | 无 | 35 | 180 天 | 值得跟踪的命名实体 |
 | `correction` | 无 | 50 | 365 天 | 被纠正的错误、错误假设、错误流程 |
 
-注意：旧架构文档曾把 `env_fact` 写成 30 天，当前实现是 14 天。
+注意：`env_fact` 的硬 TTL 是 30 天。半衰期仍为 7 天，因此排序会快速降权，
+但基础设施坐标不会在两周内被强制归档。被已安装技能引用为证据的实例在
+TTL 到期时保留，不参与归档。
 
 这些类不是本体数据。`OntologyPatch` 的 `add_type`、`update_type`、`remove_type` 和 `set_category_alias` 一旦指向核心类或核心类别，都会被拒绝；项目覆盖层同样不能定义、禁用或补丁核心类。
 
