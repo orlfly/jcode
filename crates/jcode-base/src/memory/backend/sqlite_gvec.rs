@@ -542,6 +542,21 @@ impl GraphBackend for SqliteGvecBackend {
     fn save(&self, key: &StoreKey, graph: &MemoryGraph) -> Result<()> {
         let _guard = self.write_lock.lock().unwrap_or_else(|p| p.into_inner());
         let g = self.graph(key)?;
+        // `save` is a replace-all: it drops every node and edge before writing
+        // the snapshot. Without a transaction a failure halfway through (lock
+        // timeout, bad row, process exit) left the store truncated - live data
+        // lost 346 active memories this way during a maintenance pass. The
+        // whole rewrite is atomic now: either the new snapshot lands or the old
+        // one survives.
+        self.db
+            .db
+            .conn
+            .0
+            .lock()
+            .map_err(|e| anyhow::anyhow!("save transaction lock: {e}"))?
+            .execute_batch("BEGIN IMMEDIATE")
+            .map_err(|e| anyhow::anyhow!("BEGIN IMMEDIATE for {key:?}: {e}"))?;
+        let result: Result<()> = (|| {
         // Ensure the FTS5 shadow index exists and stays in sync BEFORE
         // rewriting the nodes table. `remember_project`/`save_project_graph`
         // route through `save()` (the slow replace-all path) rather than
@@ -582,6 +597,24 @@ impl GraphBackend for SqliteGvecBackend {
         }
         save_metadata(&g, &graph.metadata)?;
         self.revision.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+        })();
+        let conn = self
+            .db
+            .db
+            .conn
+            .0
+            .lock()
+            .map_err(|e| anyhow::anyhow!("save transaction lock: {e}"))?;
+        match result {
+            Ok(()) => conn
+                .execute_batch("COMMIT")
+                .map_err(|e| anyhow::anyhow!("COMMIT for {key:?}: {e}"))?,
+            Err(error) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(error);
+            }
+        }
         Ok(())
     }
 
@@ -1537,6 +1570,39 @@ mod tests {
             reader.load(&key).unwrap().memory_count(),
             2,
             "another connection's write must invalidate the cached graph"
+        );
+    }
+
+    #[test]
+    fn failed_replace_all_save_keeps_previous_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("atomic.sqlite");
+        let backend = SqliteGvecBackend::open(&path).unwrap();
+        let key = StoreKey::new("atomic-save");
+        let mut graph = MemoryGraph::new();
+        graph.add_memory(MemoryEntry::new(MemoryCategory::Fact, "keep me one"));
+        graph.add_memory(MemoryEntry::new(MemoryCategory::Fact, "keep me two"));
+        backend.save(&key, &graph).unwrap();
+
+        // Another connection holds the write lock, so BEGIN IMMEDIATE fails.
+        // The replace-all must not have dropped the existing rows.
+        let blocker = Database::open(path.to_str().unwrap()).unwrap();
+        let conn = blocker.conn.0.lock().unwrap();
+        conn.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let empty = MemoryGraph::new();
+        let error = backend.save(&key, &empty).unwrap_err();
+        assert!(
+            error.to_string().to_lowercase().contains("busy")
+                || error.to_string().contains("BEGIN IMMEDIATE"),
+            "unexpected error: {error}"
+        );
+        conn.execute_batch("ROLLBACK").unwrap();
+        drop(conn);
+
+        assert_eq!(
+            backend.load(&key).unwrap().memory_count(),
+            2,
+            "a failed replace-all must leave the previous snapshot intact"
         );
     }
 
