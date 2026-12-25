@@ -3294,7 +3294,7 @@ impl MemoryManager {
                     continue;
                 }
             };
-            let mut accepted_ids = Vec::new();
+            let mut accepted: Vec<(String, String)> = Vec::new();
             for item in items {
                 if graph.memories.contains_key(&item.new.id) {
                     report.skipped_existing += 1;
@@ -3325,17 +3325,18 @@ impl MemoryManager {
                     report.failed += 1;
                     continue;
                 }
-                report.accepted += 1;
-                *report.by_action.entry(item.action.clone()).or_default() += 1;
-                accepted_ids.push(item.id.clone());
+                accepted.push((item.id.clone(), item.action.clone()));
             }
-            if apply && !accepted_ids.is_empty() {
+            if apply && !accepted.is_empty() {
                 if manager.save_review_graph(first, &graph).is_err() {
-                    report.failed += accepted_ids.len();
-                    report.accepted = report.accepted.saturating_sub(accepted_ids.len());
+                    report.failed += accepted.len();
                     continue;
                 }
-                for id in accepted_ids {
+            }
+            for (id, action) in accepted {
+                report.accepted += 1;
+                *report.by_action.entry(action).or_default() += 1;
+                if apply {
                     let _ = review::update_status(
                         &mut all_items,
                         &id,
