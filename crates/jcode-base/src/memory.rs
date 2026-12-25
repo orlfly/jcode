@@ -1355,6 +1355,76 @@ impl TtlGcReport {
     }
 }
 
+/// Outcome of a provenance-locator backfill pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LocatorBackfillReport {
+    pub stores: usize,
+    /// Instances whose provenance existed but carried no locator.
+    pub candidates: usize,
+    /// Candidates that received a locator.
+    pub filled: usize,
+    pub from_reinforcement: usize,
+    pub from_session_source: usize,
+    pub from_source: usize,
+    /// Candidates with no reinforcement, session id, or source to derive from.
+    pub skipped_no_source: usize,
+    pub applied: bool,
+}
+
+impl LocatorBackfillReport {
+    pub fn summary(&self) -> String {
+        let mut out = format!(
+            "Locator backfill: {} store(s), {} candidate(s), {} filled \
+             ({} reinforcement, {} session source, {} other source), {} without source",
+            self.stores,
+            self.candidates,
+            self.filled,
+            self.from_reinforcement,
+            self.from_session_source,
+            self.from_source,
+            self.skipped_no_source
+        );
+        if !self.applied && self.filled > 0 {
+            out.push_str(". Dry run. Re-run with --apply to write.");
+        }
+        out
+    }
+}
+
+/// Outcome of an exact-duplicate merge pass.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DuplicateMergeReport {
+    pub stores: usize,
+    /// Groups of two or more active instances with identical normalized content.
+    pub groups: usize,
+    /// Instances that were duplicates of a canonical row.
+    pub duplicates: usize,
+    /// Duplicates archived into their canonical row.
+    pub merged: usize,
+    pub tags_added: usize,
+    pub edges_moved: usize,
+    /// Duplicates skipped because the status transition to archived was illegal.
+    pub skipped: usize,
+    pub applied: bool,
+}
+
+impl DuplicateMergeReport {
+    pub fn summary(&self) -> String {
+        let mut out = format!(
+            "Duplicate merge: {} store(s), {} duplicate group(s), {} duplicate row(s), \
+             {} merged, {} tag(s) added, {} edge(s) moved",
+            self.stores, self.groups, self.duplicates, self.merged, self.tags_added, self.edges_moved
+        );
+        if self.skipped > 0 {
+            out.push_str(&format!(", {} skipped", self.skipped));
+        }
+        if !self.applied && self.merged > 0 {
+            out.push_str(". Dry run. Re-run with --apply to archive duplicates.");
+        }
+        out
+    }
+}
+
 /// Outcome of an all-store ontology data migration.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OntologyMigrationReport {
@@ -3424,6 +3494,285 @@ impl MemoryManager {
         Ok(report)
     }
 
+    /// Fill missing provenance locators from evidence that already exists on
+    /// the instance.
+    ///
+    /// Older rows recorded a session source but no locator, or were reinforced
+    /// with a `session_id` + message index. Both are real pointers, so a
+    /// backfill can make provenance auditable without inventing data. Rows with
+    /// no provenance, no reinforcement and no source stay untouched and are
+    /// reported as `skipped_no_source`.
+    pub fn backfill_locators(&self, apply: bool) -> Result<LocatorBackfillReport> {
+        fn derived(entry: &MemoryEntry) -> Option<(String, &'static str)> {
+            if let Some(last) = entry.reinforcements.last()
+                && !last.session_id.is_empty()
+            {
+                return Some((
+                    format!("session:{}#{}", last.session_id, last.message_index),
+                    "reinforcement",
+                ));
+            }
+            let provenance_source = entry
+                .provenance
+                .as_ref()
+                .map(|provenance| provenance.source.trim())
+                .unwrap_or("");
+            let source = if provenance_source.is_empty() {
+                entry.source.as_deref().map(str::trim).unwrap_or("")
+            } else {
+                provenance_source
+            };
+            if source.starts_with("session_") {
+                Some((format!("session:{source}"), "session_source"))
+            } else if !source.is_empty() {
+                Some((format!("source:{source}"), "source"))
+            } else {
+                None
+            }
+        }
+
+        let mut report = LocatorBackfillReport {
+            applied: apply,
+            ..LocatorBackfillReport::default()
+        };
+        report.stores = self.for_each_store(|_key, graph| {
+            let mut changed = false;
+            for entry in graph.memories.values_mut() {
+                if jcode_memory_types::is_link_id(&entry.id) {
+                    continue;
+                }
+                let Some(provenance) = entry.provenance.as_ref() else {
+                    continue;
+                };
+                if provenance.locator.is_some() {
+                    continue;
+                }
+                report.candidates += 1;
+                let Some((locator, origin)) = derived(entry) else {
+                    report.skipped_no_source += 1;
+                    continue;
+                };
+                if let Some(provenance) = entry.provenance.as_mut() {
+                    provenance.locator = Some(locator);
+                }
+                report.filled += 1;
+                match origin {
+                    "reinforcement" => report.from_reinforcement += 1,
+                    "session_source" => report.from_session_source += 1,
+                    _ => report.from_source += 1,
+                }
+                changed = true;
+            }
+            apply && changed
+        })?;
+        Ok(report)
+    }
+
+    /// Merge active instances whose content is identical after normalization.
+    ///
+    /// The canonical row is the most authoritative, most confident, most used
+    /// one. Duplicates contribute their tags, subject key, metrics and graph
+    /// edges, then are archived with a reason pointing at the canonical id.
+    /// Nothing is deleted, so a bad merge can be inspected and restored.
+    ///
+    /// Two rows that merely share a `subject_key` are not duplicates: a subject
+    /// such as an API route legitimately accumulates many distinct facts.
+    pub fn merge_duplicate_memories(&self, apply: bool) -> Result<DuplicateMergeReport> {
+        let mut report = DuplicateMergeReport {
+            applied: apply,
+            ..DuplicateMergeReport::default()
+        };
+        report.stores = self.for_each_store(|_key, graph| {
+            let mut by_content: std::collections::HashMap<String, Vec<String>> =
+                std::collections::HashMap::new();
+            for entry in graph.memories.values() {
+                if jcode_memory_types::is_link_id(&entry.id)
+                    || !entry.active
+                    || entry.lifecycle.status != jcode_memory_types::MemoryStatus::Active
+                {
+                    continue;
+                }
+                let key = jcode_memory_types::normalize_search_text(&entry.content);
+                if key.is_empty() {
+                    continue;
+                }
+                by_content.entry(key).or_default().push(entry.id.clone());
+            }
+            let mut changed = false;
+            for mut ids in by_content.into_values().filter(|ids| ids.len() > 1) {
+                report.groups += 1;
+                report.duplicates += ids.len() - 1;
+                ids.sort_by(|left, right| {
+                    let left_entry = &graph.memories[left];
+                    let right_entry = &graph.memories[right];
+                    right_entry
+                        .effective_provenance()
+                        .method
+                        .authority_rank()
+                        .cmp(&left_entry.effective_provenance().method.authority_rank())
+                        .then_with(|| {
+                            right_entry
+                                .effective_provenance()
+                                .confidence
+                                .total_cmp(&left_entry.effective_provenance().confidence)
+                        })
+                        .then_with(|| right_entry.access_count.cmp(&left_entry.access_count))
+                        .then_with(|| right_entry.updated_at.cmp(&left_entry.updated_at))
+                        .then_with(|| left.cmp(right))
+                });
+                let canonical_id = ids[0].clone();
+                for duplicate_id in ids.into_iter().skip(1) {
+                    let Some((tags_added, edges_moved)) =
+                        Self::merge_duplicate_into(graph, &canonical_id, &duplicate_id)
+                    else {
+                        report.skipped += 1;
+                        continue;
+                    };
+                    report.merged += 1;
+                    report.tags_added += tags_added;
+                    report.edges_moved += edges_moved;
+                    changed = true;
+                }
+            }
+            apply && changed
+        })?;
+        Ok(report)
+    }
+
+    /// Merge `duplicate_id` into `canonical_id`. Returns `(tags_added,
+    /// edges_moved)` or `None` when the duplicate could not be archived.
+    fn merge_duplicate_into(
+        graph: &mut MemoryGraph,
+        canonical_id: &str,
+        duplicate_id: &str,
+    ) -> Option<(usize, usize)> {
+        if canonical_id == duplicate_id || !graph.memories.contains_key(canonical_id) {
+            return None;
+        }
+        let duplicate = graph.memories.get(duplicate_id)?.clone();
+        if !duplicate.active {
+            return None;
+        }
+
+        // Move outgoing knowledge edges (tags are unioned through tag_memory).
+        let outgoing = graph
+            .edges
+            .get(duplicate_id)
+            .cloned()
+            .unwrap_or_default();
+        let mut edges_moved = 0usize;
+        for edge in outgoing {
+            if matches!(edge.kind, jcode_memory_types::EdgeKind::HasTag) {
+                continue;
+            }
+            graph.remove_edge(duplicate_id, &edge.target, &edge.kind);
+            if edge.target == canonical_id {
+                continue;
+            }
+            graph.add_edge(canonical_id, &edge.target, edge.kind);
+            edges_moved += 1;
+        }
+
+        // Move incoming knowledge edges from other memories. Tag nodes are
+        // skipped: has_tag edges point from memory to tag, so retargeting one
+        // from `tag:x` would invert the relation.
+        let incoming = graph
+            .reverse_edges
+            .get(duplicate_id)
+            .cloned()
+            .unwrap_or_default();
+        for source in incoming {
+            if source == canonical_id
+                || source == duplicate_id
+                || jcode_memory_types::is_link_id(&source)
+                || !graph.memories.contains_key(&source)
+            {
+                continue;
+            }
+            let kinds: Vec<jcode_memory_types::EdgeKind> = graph
+                .edges
+                .get(&source)
+                .map(|edges| {
+                    edges
+                        .iter()
+                        .filter(|edge| edge.target == duplicate_id)
+                        .map(|edge| edge.kind.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
+            for kind in kinds {
+                graph.remove_edge(&source, duplicate_id, &kind);
+                graph.add_edge(&source, canonical_id, kind);
+                edges_moved += 1;
+            }
+        }
+
+        let new_tags: Vec<String> = {
+            let canonical = graph.memories.get_mut(canonical_id)?;
+            let mut new_tags = Vec::new();
+            for tag in &duplicate.tags {
+                if !canonical.tags.iter().any(|existing| existing == tag) {
+                    canonical.tags.push(tag.clone());
+                    new_tags.push(tag.clone());
+                }
+            }
+            if canonical.subject_key.is_none() {
+                canonical.subject_key = duplicate.subject_key.clone();
+            }
+            canonical.critical |= duplicate.critical;
+            canonical.access_count = canonical
+                .access_count
+                .saturating_add(duplicate.access_count);
+            canonical.metrics.retrieval_count = canonical
+                .metrics
+                .retrieval_count
+                .saturating_add(duplicate.metrics.retrieval_count);
+            canonical.metrics.injection_count = canonical
+                .metrics
+                .injection_count
+                .saturating_add(duplicate.metrics.injection_count);
+            canonical.metrics.outcome_successes = canonical
+                .metrics
+                .outcome_successes
+                .saturating_add(duplicate.metrics.outcome_successes);
+            canonical.metrics.outcome_failures = canonical
+                .metrics
+                .outcome_failures
+                .saturating_add(duplicate.metrics.outcome_failures);
+            if canonical.metrics.last_retrieved_at.is_none() {
+                canonical.metrics.last_retrieved_at = duplicate.metrics.last_retrieved_at;
+            }
+            if canonical.metrics.last_injected_at.is_none() {
+                canonical.metrics.last_injected_at = duplicate.metrics.last_injected_at;
+            }
+            if let Some(provenance) = canonical.provenance.as_mut()
+                && provenance.confirmed_by.is_none()
+                && let Some(duplicate_provenance) = duplicate.provenance.as_ref()
+            {
+                provenance.confirmed_by = duplicate_provenance.confirmed_by.clone();
+                provenance.confirmed_at = duplicate_provenance.confirmed_at;
+            }
+            let session_id = duplicate
+                .provenance
+                .as_ref()
+                .map(|provenance| provenance.source.as_str())
+                .filter(|source| !source.is_empty())
+                .unwrap_or("merge");
+            canonical.reinforce(session_id, 0);
+            canonical.refresh_search_text();
+            new_tags
+        };
+        for tag in &new_tags {
+            graph.tag_memory(canonical_id, tag);
+        }
+
+        graph.archive_memory(
+            duplicate_id,
+            format!("merged exact duplicate into {canonical_id}"),
+        )?;
+        Some((new_tags.len(), edges_moved))
+    }
+
     pub fn reject_review(
         &self,
         id: &str,
@@ -3644,6 +3993,7 @@ impl MemoryManager {
 
         let mut report = MemoryHealthReport::default();
         let mut subjects: HashMap<String, usize> = HashMap::new();
+        let mut contents: HashMap<String, usize> = HashMap::new();
         let visited = self.for_each_store(|key, graph| {
             for entry in graph.all_memories() {
                 // Skill/goal mirrors are link nodes, not user memories. They
@@ -3685,6 +4035,16 @@ impl MemoryManager {
                     .categories
                     .entry(entry.category.to_string())
                     .or_default() += 1;
+                if entry.active
+                    && entry.lifecycle.status == jcode_memory_types::MemoryStatus::Active
+                {
+                    *contents
+                        .entry(format!(
+                            "{key}:{}",
+                            jcode_memory_types::normalize_search_text(&entry.content)
+                        ))
+                        .or_default() += 1;
+                }
                 if let Some(subject) = entry.subject_key.as_deref() {
                     *subjects
                         .entry(format!(
@@ -3702,6 +4062,11 @@ impl MemoryManager {
             false
         })?;
         report.stores = visited;
+        report.duplicate_contents = contents
+            .values()
+            .filter(|count| **count > 1)
+            .map(|count| count - 1)
+            .sum();
         report.duplicate_subjects = subjects.values().filter(|count| **count > 1).count();
 
         let path = review::queue_path(self.test_mode)?;

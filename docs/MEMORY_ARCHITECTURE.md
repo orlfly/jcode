@@ -119,6 +119,18 @@ finalize maintenance runs even without any LLM:
   silently while the skill still looks valid.
 - **Local reclassify** (`reclassify_project_store(apply=true)`): deterministic
   classifier for residual rows (procedures → contracts → env facts).
+- **Locator backfill** (`jcode memory locator-backfill [--apply]`): fills a
+  missing provenance locator from evidence already on the instance - the last
+  reinforcement (`session:<id>#<index>`), then a `session_*` source, then any
+  other source (`source:<value>`). It never invents a locator; rows with no
+  source and no reinforcement are reported as skipped. Dry run by default.
+- **Duplicate merge** (`jcode memory dedupe [--apply]`): groups active instances
+  whose content is identical after normalization. The most authoritative, most
+  confident, most used row becomes canonical; duplicates contribute tags,
+  subject key, metrics and graph edges, then are archived with a reason naming
+  the canonical id. Nothing is deleted. Rows that only share a `subject_key`
+  are deliberately not merged - one API route legitimately carries many
+  distinct facts.
 - **Skill distillation** (`distill_skill_evidence`, once per day per machine):
   see the next section.
 

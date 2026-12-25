@@ -1494,6 +1494,35 @@ pub(crate) enum MemoryCommand {
     /// Show memory statistics
     Stats,
 
+    /// Fill missing provenance locators from session sources and reinforcements
+    ///
+    /// Dry run unless --apply. Never invents a locator: rows with no source and
+    /// no reinforcement stay untouched.
+    LocatorBackfill {
+        /// Write the derived locators
+        #[arg(long)]
+        apply: bool,
+
+        /// Emit JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Merge exact duplicate memories inside each store
+    ///
+    /// Duplicates are archived (never deleted) after their tags, subject key,
+    /// metrics and graph edges move to the canonical row. Two memories that
+    /// merely share a subject key are not considered duplicates.
+    Dedupe {
+        /// Archive the duplicates instead of only reporting them
+        #[arg(long)]
+        apply: bool,
+
+        /// Emit JSON instead of plain text
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Re-extract memories from historical session transcripts
     ///
     /// Dry run unless --apply. Select sessions with repeated --session flags or

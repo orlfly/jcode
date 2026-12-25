@@ -1567,6 +1567,14 @@ pub enum MemorySubcommand {
         overwrite: bool,
     },
     Stats,
+    LocatorBackfill {
+        apply: bool,
+        json: bool,
+    },
+    Dedupe {
+        apply: bool,
+        json: bool,
+    },
     ReExtract {
         sessions: Vec<String>,
         manifest: Option<String>,
@@ -2141,6 +2149,24 @@ async fn run_memory_command_for_dir(
             println!("\nBy category:");
             for (cat, count) in &categories {
                 println!("  {}: {}", cat, count);
+            }
+        }
+
+        MemorySubcommand::LocatorBackfill { apply, json } => {
+            let report = manager.backfill_locators(apply)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.summary());
+            }
+        }
+
+        MemorySubcommand::Dedupe { apply, json } => {
+            let report = manager.merge_duplicate_memories(apply)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!("{}", report.summary());
             }
         }
 

@@ -26,6 +26,10 @@ pub(super) fn map_memory_subcommand(
             overwrite,
         },
         MemoryCommand::Stats => commands::MemorySubcommand::Stats,
+        MemoryCommand::LocatorBackfill { apply, json } => {
+            commands::MemorySubcommand::LocatorBackfill { apply, json }
+        }
+        MemoryCommand::Dedupe { apply, json } => commands::MemorySubcommand::Dedupe { apply, json },
         MemoryCommand::ReExtract {
             sessions,
             manifest,

@@ -124,6 +124,11 @@ pub struct MemoryHealthReport {
     pub missing_provenance: usize,
     pub missing_locator: usize,
     pub contradictions: usize,
+    /// Extra active rows whose normalized content duplicates another row in the
+    /// same store. Unlike `duplicate_subjects`, these are true duplicates and
+    /// are what `memory dedupe` merges.
+    #[serde(default)]
+    pub duplicate_contents: usize,
     pub duplicate_subjects: usize,
     pub categories: BTreeMap<String, usize>,
     pub reviews: ReviewHealth,
@@ -132,7 +137,7 @@ pub struct MemoryHealthReport {
 impl MemoryHealthReport {
     pub fn summary(&self) -> String {
         format!(
-            "{} store(s), {} memories ({} active, {} superseded), {} needs review, {} critical, {} contradiction(s), {} pending review(s), oldest {} day(s)",
+            "{} store(s), {} memories ({} active, {} superseded), {} needs review, {} critical, {} contradiction(s), {} duplicate row(s), {} pending review(s), oldest {} day(s)",
             self.stores,
             self.memories,
             self.active,
@@ -140,6 +145,7 @@ impl MemoryHealthReport {
             self.needs_review,
             self.critical,
             self.contradictions,
+            self.duplicate_contents,
             self.reviews.pending,
             self.reviews.oldest_pending_days.unwrap_or_default()
         )

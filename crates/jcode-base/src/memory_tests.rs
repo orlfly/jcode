@@ -1776,6 +1776,206 @@ fn skill_invocation_touches_its_evidence() {
 }
 
 #[test]
+fn locator_backfill_uses_reinforcement_then_source() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/locator-backfill");
+        let from_session = manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Observation,
+                    "The deploy host answers on 192.0.2.10",
+                )
+                .with_provenance(
+                    ProvenanceRecord::new(
+                        "session_deer_1793418614214_0615a95f96476",
+                        ExtractionMethod::LlmExtraction,
+                    )
+                    .with_confidence(0.9),
+                ),
+            )
+            .unwrap();
+        let from_reinforcement = manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Observation,
+                    "The staging database requires an SSH tunnel",
+                )
+                .with_provenance(
+                    ProvenanceRecord::new("llm", ExtractionMethod::LlmExtraction)
+                        .with_confidence(0.9),
+                ),
+            )
+            .unwrap();
+        let mut graph = manager.load_project_graph().unwrap();
+        graph
+            .memories
+            .get_mut(&from_reinforcement)
+            .unwrap()
+            .reinforce("session_re_1", 9);
+        manager.save_project_graph(&graph).unwrap();
+
+        assert_eq!(
+            manager.health_report().unwrap().missing_locator,
+            2,
+            "both rows start without a locator"
+        );
+        let dry = manager.backfill_locators(false).expect("dry run");
+        assert_eq!(dry.candidates, 2);
+        assert_eq!(dry.filled, 2);
+        assert_eq!(dry.from_session_source, 1);
+        assert_eq!(dry.from_reinforcement, 1);
+        assert!(
+            manager.load_project_graph().unwrap().memories[&from_session]
+                .provenance
+                .as_ref()
+                .unwrap()
+                .locator
+                .is_none(),
+            "a dry run must not write"
+        );
+
+        let applied = manager.backfill_locators(true).expect("apply");
+        assert_eq!(applied.filled, 2);
+        let graph = manager.load_project_graph().unwrap();
+        assert_eq!(
+            graph.memories[&from_session]
+                .provenance
+                .as_ref()
+                .unwrap()
+                .locator
+                .as_deref(),
+            Some("session:session_deer_1793418614214_0615a95f96476")
+        );
+        assert_eq!(
+            graph.memories[&from_reinforcement]
+                .provenance
+                .as_ref()
+                .unwrap()
+                .locator
+                .as_deref(),
+            Some("session:session_re_1#9")
+        );
+        assert_eq!(
+            manager.backfill_locators(true).expect("idempotent").candidates,
+            0
+        );
+        assert_eq!(
+            manager.health_report().unwrap().missing_locator,
+            0,
+            "every derivable locator was filled"
+        );
+    });
+}
+
+#[test]
+fn duplicate_merge_archives_exact_duplicate_and_moves_edges() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/duplicate-merge");
+        let canonical_id = manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Observation,
+                    "The staging cluster restarts nightly at 02:00.",
+                )
+                .with_tags(vec!["ops".to_string()])
+                .with_provenance(
+                    ProvenanceRecord::new("session_a", ExtractionMethod::UserStated)
+                        .with_confidence(0.99),
+                ),
+            )
+            .unwrap();
+        let duplicate_id = "mem_duplicate_exact".to_string();
+        let mut graph = manager.load_project_graph().unwrap();
+        let target_id = graph.add_memory(
+            MemoryEntry::new(MemoryCategory::Observation, "A separate linked fact").with_id(
+                "mem_merge_edge_target",
+            ),
+        );
+        graph.add_memory(
+            MemoryEntry::new(
+                MemoryCategory::Observation,
+                "the staging cluster restarts nightly at 02:00",
+            )
+            .with_id(&duplicate_id)
+            .with_tags(vec!["nightly".to_string()])
+            .with_provenance(
+                ProvenanceRecord::new("session_b", ExtractionMethod::LlmExtraction)
+                    .with_confidence(0.8),
+            ),
+        );
+        graph.add_edge(
+            &duplicate_id,
+            &target_id,
+            jcode_memory_types::EdgeKind::RelatesTo { weight: 0.9 },
+        );
+        manager.save_project_graph(&graph).unwrap();
+        assert_eq!(
+            manager.health_report().unwrap().duplicate_contents,
+            1,
+            "health counts the duplicate row"
+        );
+
+        let dry = manager.merge_duplicate_memories(false).expect("dry run");
+        assert_eq!(dry.groups, 1);
+        assert_eq!(dry.duplicates, 1);
+        assert_eq!(dry.merged, 1);
+        assert_eq!(dry.edges_moved, 1);
+        assert!(
+            manager.load_project_graph().unwrap().memories[&duplicate_id].active,
+            "a dry run must not archive"
+        );
+
+        let applied = manager.merge_duplicate_memories(true).expect("apply");
+        assert_eq!(applied.merged, 1);
+        assert_eq!(applied.tags_added, 1);
+        assert_eq!(applied.edges_moved, 1);
+        let graph = manager.load_project_graph().unwrap();
+        let duplicate = &graph.memories[&duplicate_id];
+        assert!(!duplicate.active);
+        assert_eq!(
+            duplicate.lifecycle.status,
+            crate::memory_types::MemoryStatus::Archived
+        );
+        assert!(
+            duplicate
+                .lifecycle
+                .deprecated_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains(&canonical_id))
+        );
+        let canonical = &graph.memories[&canonical_id];
+        assert!(canonical.tags.contains(&"nightly".to_string()));
+        assert!(
+            canonical
+                .reinforcements
+                .iter()
+                .any(|reinforcement| reinforcement.session_id == "session_b"),
+            "the merge keeps a provenance breadcrumb"
+        );
+        assert!(
+            graph
+                .get_edges(&canonical_id)
+                .iter()
+                .any(|edge| edge.target == target_id
+                    && matches!(edge.kind, jcode_memory_types::EdgeKind::RelatesTo { .. })),
+            "the duplicate's edges move to the canonical row"
+        );
+        assert_eq!(
+            manager
+                .merge_duplicate_memories(true)
+                .expect("idempotent")
+                .groups,
+            0
+        );
+        assert_eq!(
+            manager.health_report().unwrap().duplicate_contents,
+            0,
+            "health sees one active row after the merge"
+        );
+    });
+}
+
+#[test]
 fn deprecated_fact_type_still_maps_to_a_ttl_bearing_type() {
     // v1 `fact` is aliased to `observation` (90d TTL), so old rows converge too.
     with_temp_home(|_| {
