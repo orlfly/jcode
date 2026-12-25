@@ -100,6 +100,13 @@ async fn run_final_extraction(transcript: String, session_id: String, working_di
         return;
     }
     let manager = manager_for_working_dir(working_dir.as_deref());
+    if manager.extraction_is_paused() {
+        // The source-health circuit breaker is open. Do not call the model and
+        // do not log `ExtractionComplete { count: 0 }`: a skipped run is not a
+        // successful extraction that found nothing.
+        crate::logging::info("Memory extraction skipped: source health is paused");
+        return;
+    }
     match manager
         .extract_from_transcript(&transcript, &session_id)
         .await

@@ -1559,7 +1559,7 @@ mod tests {
         // v2 rule: every declared type must carry a TTL or an explicit
         // retention justification, and the TTL-bearing types are the two
         // perishable ones.
-        assert_eq!(onto.get_type(TYPE_ENV_FACT).unwrap().ttl_days, Some(14.0));
+        assert_eq!(onto.get_type(TYPE_ENV_FACT).unwrap().ttl_days, Some(30.0));
         assert_eq!(
             onto.get_type(TYPE_OBSERVATION).unwrap().ttl_days,
             Some(90.0)
@@ -1612,7 +1612,7 @@ mod tests {
         assert_eq!(restored.version, DEFAULT_ONTOLOGY_VERSION);
         assert_eq!(
             restored.get_type(TYPE_ENV_FACT).unwrap().ttl_days,
-            Some(14.0)
+            Some(30.0)
         );
     }
 

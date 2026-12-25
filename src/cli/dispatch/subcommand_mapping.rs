@@ -59,6 +59,8 @@ pub(super) fn map_memory_subcommand(
             actions,
             new_action,
             max,
+            min_confidence,
+            min_similarity,
             project,
             apply,
         } => commands::MemorySubcommand::Review {
@@ -71,6 +73,8 @@ pub(super) fn map_memory_subcommand(
             actions,
             new_action,
             max,
+            min_confidence,
+            min_similarity,
             project,
             apply,
         },

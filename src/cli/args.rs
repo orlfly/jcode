@@ -1569,6 +1569,14 @@ pub(crate) enum MemoryCommand {
         #[arg(long, default_value_t = 100)]
         max: usize,
 
+        /// Minimum extraction confidence for accept-batch, e.g. 0.8
+        #[arg(long)]
+        min_confidence: Option<f32>,
+
+        /// Minimum similarity for targeted accept-batch actions, e.g. 0.4
+        #[arg(long)]
+        min_similarity: Option<f32>,
+
         /// Exact project directory filter for accept-batch/prune-stale
         #[arg(long)]
         project: Option<String>,

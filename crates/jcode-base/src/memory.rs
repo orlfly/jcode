@@ -1319,6 +1319,8 @@ pub struct TtlGcReport {
     pub archived: usize,
     /// Instances physically removed by [`MemoryManager::purge_archived_memories`].
     pub purged: usize,
+    /// Expired instances kept because an installed skill cites them as evidence.
+    pub retained_evidence: usize,
 }
 
 impl ReclassifyReport {
@@ -1349,6 +1351,7 @@ impl TtlGcReport {
     fn merge(&mut self, other: TtlGcReport) {
         self.archived += other.archived;
         self.purged += other.purged;
+        self.retained_evidence += other.retained_evidence;
     }
 }
 
@@ -3067,6 +3070,19 @@ impl MemoryManager {
         let mut gates = write_confirmation_gates(old.as_ref(), &entry);
         gates.extend_from_slice(forced_gates);
         gates.dedup();
+        // G4 protects against bulk *changes* to existing knowledge. An insert
+        // has no old value to overwrite, and a relate only adds an edge, so
+        // neither can destroy data. Forcing a human review on additive writes
+        // turned a healthy extraction batch into a durable queue item and
+        // starved both recall and skill distillation. Keep G4 for supersede,
+        // contradict, and reinforce, where an existing row actually changes.
+        if matches!(
+            outcome.action,
+            jcode_memory_types::reconcile::ReconcileAction::Insert
+                | jcode_memory_types::reconcile::ReconcileAction::Relate { .. }
+        ) {
+            gates.retain(|gate| *gate != jcode_memory_types::ConfirmationGate::BatchChange);
+        }
         if tier == AdmissionTier::PendingOnly || !gates.is_empty() {
             let reason = if tier == AdmissionTier::PendingOnly {
                 format!(
@@ -3210,6 +3226,8 @@ impl MemoryManager {
         actions: &[String],
         project: Option<&str>,
         max: usize,
+        min_confidence: Option<f32>,
+        min_similarity: Option<f32>,
         apply: bool,
     ) -> Result<ReviewBatchReport> {
         let path = review::queue_path(self.test_mode)?;
@@ -3227,6 +3245,15 @@ impl MemoryManager {
                     && (wanted.is_empty() || wanted.contains(item.action.as_str()))
                     && project.is_none_or(|project| {
                         item.project_dir.as_deref() == Some(project)
+                    })
+                    && min_confidence.is_none_or(|min| {
+                        item.new.effective_provenance().confidence >= min
+                    })
+                    && min_similarity.is_none_or(|min| {
+                        // Only targeted actions carry a meaningful similarity.
+                        // A plain insert has no old row and is admitted on its
+                        // provenance confidence instead.
+                        item.action == "insert" || item.similarity >= min
                     })
             })
             .take(max)
@@ -3691,17 +3718,33 @@ impl MemoryManager {
     }
 
     pub fn extraction_is_paused(&self) -> bool {
-        self.extraction_health()
-            .map(|health| health.paused)
-            .unwrap_or(false)
+        let Ok(path) = source_health::health_path(self.test_mode) else {
+            return false;
+        };
+        let Ok(mut health) = source_health::load(&path) else {
+            return false;
+        };
+        let now = Utc::now();
+        let mut changed = health.maybe_auto_resume(now);
+        // Legacy health files predate `pause_kind`. If their recent non-empty
+        // batches look healthy, the pause came from zero-candidate batches
+        // being scored as 0.0 confidence. Heal it once instead of latching for
+        // another month.
+        if health.paused && health.pause_kind.is_none() && health.looks_recovered() {
+            health.clear_pause();
+            changed = true;
+        }
+        if changed {
+            let _ = source_health::save(&path, &health);
+        }
+        health.paused
     }
 
     /// Resume automatic extraction after a health pause.
     pub fn resume_extraction(&self) -> Result<ExtractionHealth> {
         let path = source_health::health_path(self.test_mode)?;
         let mut health = source_health::load(&path)?;
-        health.paused = false;
-        health.pause_reason = None;
+        health.clear_pause();
         source_health::save(&path, &health)?;
         Ok(health)
     }
@@ -3720,8 +3763,15 @@ impl MemoryManager {
     ) -> Result<ExtractionHealth> {
         let path = source_health::health_path(self.test_mode)?;
         let mut health = source_health::load(&path)?;
+        let now = Utc::now();
+        // A successful non-empty batch means the source is working again. This
+        // can only happen for an in-flight batch after a pause, but clearing
+        // here keeps the state machine consistent.
+        if health.paused && candidates > 0 && failed == 0 && avg_confidence >= 0.7 {
+            health.clear_pause();
+        }
         health.batches.push(ExtractionBatch {
-            at: Utc::now(),
+            at: now,
             session_id: session_id.to_string(),
             candidates,
             admitted,
@@ -3733,32 +3783,45 @@ impl MemoryManager {
         if health.batches.len() > 100 {
             health.batches.drain(0..health.batches.len() - 100);
         }
+        if candidates > 0 {
+            health.last_success_at = Some(now);
+        }
 
         let recent = health.recent_batches().to_vec();
         let total_candidates = recent.iter().map(|batch| batch.candidates).sum::<usize>();
         let total_failed = recent.iter().map(|batch| batch.failed).sum::<usize>();
         let total = total_candidates.max(total_failed);
-        if recent.len() >= 3 && total >= source_health::MIN_CANDIDATES_FOR_PAUSE {
+        if !health.paused
+            && recent.len() >= 3
+            && total >= source_health::MIN_CANDIDATES_FOR_PAUSE
+        {
             let failure_rate =
                 recent.iter().map(|batch| batch.failed as f32).sum::<f32>() / total as f32;
             if failure_rate > source_health::MAX_FAILURE_RATE {
-                health.paused = true;
-                health.pause_reason = Some(format!(
-                    "extraction failure rate {:.1}% exceeds {:.0}%",
-                    failure_rate * 100.0,
-                    source_health::MAX_FAILURE_RATE * 100.0
-                ));
+                health.pause(
+                    "failure_rate",
+                    format!(
+                        "extraction failure rate {:.1}% exceeds {:.0}%",
+                        failure_rate * 100.0,
+                        source_health::MAX_FAILURE_RATE * 100.0
+                    ),
+                    now,
+                );
             }
-            // A single low-confidence batch is often an extraction outlier, not
-            // a degraded source. Require two consecutive degraded batches
-            // before pausing so one bad transcript cannot stop the pipeline.
-            if recent.len() >= 3 {
-                let baseline = recent[..recent.len() - 2]
+            // Zero-candidate batches are "nothing to extract", not "the source
+            // became untrustworthy". Excluding them prevents an empty transcript
+            // from being averaged in as 0.0 confidence and pausing the pipeline.
+            let confidence_batches: Vec<&ExtractionBatch> = recent
+                .iter()
+                .filter(|batch| batch.candidates > 0)
+                .collect();
+            if !health.paused && confidence_batches.len() >= 3 {
+                let baseline = confidence_batches[..confidence_batches.len() - 2]
                     .iter()
                     .map(|batch| batch.avg_confidence)
                     .sum::<f32>()
-                    / (recent.len() - 2) as f32;
-                let recent_two = &recent[recent.len() - 2..];
+                    / (confidence_batches.len() - 2) as f32;
+                let recent_two = &confidence_batches[confidence_batches.len() - 2..];
                 let current = recent_two
                     .iter()
                     .map(|batch| batch.avg_confidence)
@@ -3770,11 +3833,14 @@ impl MemoryManager {
                     })
                     && !health.paused
                 {
-                    health.paused = true;
-                    health.pause_reason = Some(format!(
-                        "extraction confidence dropped from {:.2} to {:.2}",
-                        baseline, current
-                    ));
+                    health.pause(
+                        "confidence_drop",
+                        format!(
+                            "extraction confidence dropped from {:.2} to {:.2}",
+                            baseline, current
+                        ),
+                        now,
+                    );
                 }
             }
         }
@@ -5047,12 +5113,22 @@ impl MemoryManager {
     ///
     /// This is the recall path that remains available when the Jev judge route
     /// is missing, which used to mean "recall returns nothing at all".
+    ///
+    /// Artifact mirrors (`goal:` / `skill:` link nodes and their derived
+    /// `::step:` / `::code:` parts) are deliberately excluded. They are not
+    /// memories: they are bounded pointers owned by another subsystem. The
+    /// automatic path adds at most one bounded skill hint through
+    /// [`Self::l1_relevance_result`], while explicit search can still reach the
+    /// full index.
     pub fn l1_relevant(&self, query: &str, limit: usize) -> Result<Vec<MemoryEntry>> {
         let normalized_query = normalize_search_text(query);
         let terms: Vec<String> = collect_skill_query_terms(query).into_iter().collect();
         let mut scored: Vec<(f32, MemoryEntry)> = self
             .collect_memories_scoped(MemoryScope::All)?
             .into_iter()
+            .filter(|entry| {
+                !jcode_memory_types::is_link_node(entry) && !entry.id.contains("::")
+            })
             .filter_map(|entry| {
                 let score = score_l1_relevance(&entry, &terms, &normalized_query);
                 (score >= L1_MIN_SCORE).then_some((score, entry))
@@ -5060,18 +5136,8 @@ impl MemoryManager {
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));
         scored.truncate(limit.min(L1_MAX_RESULTS));
-        // Link-node ids are deliberately mirrored into every scope that uses
-        // the artifact, so the same id (e.g. `skill:<name>`) legitimately
-        // appears once per store in the scan. One row per id: publication
-        // rejects duplicate ids outright ("duplicate selected memory ID"),
-        // which previously dropped the whole selection.
-        // A link node's id may come from several scopes with slightly different
-        // tag sets. The publication snapshot resolves an id duplicate to the
-        // GLOBAL copy (`snapshot_selected_memories`), so the dedupe must keep
-        // that same copy: collect order is project-then-global, and a stable
-        // sort on score keeps that relative order for equal scores, so keeping
-        // the LAST occurrence per id selects the global copy. (Regular memories
-        // have unique ids; this only rewrites duplicated link-node rows.)
+        // Defensive dedupe: publication rejects duplicate ids outright, and a
+        // legacy import can leave the same id in both scopes.
         let mut by_id: Vec<(String, MemoryEntry)> = Vec::new();
         for (_, entry) in scored {
             match by_id.iter_mut().find(|(id, _)| *id == entry.id) {
@@ -5080,8 +5146,7 @@ impl MemoryManager {
             }
         }
         let entries = by_id.into_iter().map(|(_, entry)| entry).collect();
-        let entries = self.expand_l1_links(entries, limit);
-        Ok(self.expand_skill_parts(entries, limit))
+        Ok(self.expand_l1_links(entries, limit))
     }
 
     /// Fill unused L1 slots with high-weight semantic neighbours.
@@ -5114,7 +5179,10 @@ impl MemoryManager {
                     let Some(target) = graph.get_memory(&edge.target) else {
                         continue;
                     };
-                    if !target.is_retrievable_now() || seen.contains(&target.id) {
+                    if !target.is_retrievable_now()
+                        || jcode_memory_types::is_link_node(target)
+                        || seen.contains(&target.id)
+                    {
                         continue;
                     }
                     seen.insert(target.id.clone());
@@ -5310,13 +5378,52 @@ impl MemoryManager {
     ///
     /// Link nodes (`goal:` / `skill:`) are exempt: their lifecycle belongs to the
     /// subsystem that owns the artifact.
+    ///
+    /// An expired instance that an installed skill cites as evidence is kept
+    /// instead of archived. A skill reference is a stronger "in use" signal
+    /// than a retrieval hit, and silently archiving it would leave the skill's
+    /// evidence board shrinking while the skill itself still looks valid.
     pub fn gc_expired_memories(&self) -> Result<TtlGcReport> {
-        let mut report = self.gc_scope(GcScope::Project)?;
-        report.merge(self.gc_scope(GcScope::Global)?);
+        let protected = self.skill_evidence_ids(None);
+        let mut report = self.gc_scope(GcScope::Project, &protected)?;
+        report.merge(self.gc_scope(GcScope::Global, &protected)?);
         Ok(report)
     }
 
-    fn gc_scope(&self, scope: GcScope) -> Result<TtlGcReport> {
+    /// Evidence ids cited by installed skill mirrors, optionally restricted to
+    /// one skill. Reads both scopes because a global skill can cite project
+    /// evidence, and a project mirror can cite global evidence.
+    fn skill_evidence_ids(
+        &self,
+        only_skill: Option<&str>,
+    ) -> std::collections::HashSet<String> {
+        let wanted = only_skill.map(|name| format!("skill:{name}"));
+        let mut ids = std::collections::HashSet::new();
+        for graph in [self.load_project_graph(), self.load_global_graph()]
+            .into_iter()
+            .flatten()
+        {
+            for entry in graph.all_memories() {
+                if !is_skill_root_id(&entry.id) {
+                    continue;
+                }
+                if wanted.as_deref().is_some_and(|wanted| entry.id != wanted) {
+                    continue;
+                }
+                if let Some(artifact) = &entry.artifact {
+                    ids.extend(artifact.declared_evidence.iter().cloned());
+                    ids.extend(artifact.resolved_evidence.iter().cloned());
+                }
+            }
+        }
+        ids
+    }
+
+    fn gc_scope(
+        &self,
+        scope: GcScope,
+        protected_evidence: &std::collections::HashSet<String>,
+    ) -> Result<TtlGcReport> {
         let mut report = TtlGcReport::default();
         let mut graph = match scope {
             GcScope::Project => match self.load_project_graph() {
@@ -5328,6 +5435,7 @@ impl MemoryManager {
         let ontology = self.ontology_for_graph(&graph);
         let now = chrono::Utc::now();
         let mut changed = false;
+        let mut retained_evidence = 0usize;
         let candidates: Vec<(String, f32, String)> = graph
             .active_memories()
             .filter(|entry| !jcode_memory_types::is_link_node(entry))
@@ -5335,9 +5443,17 @@ impl MemoryManager {
                 let type_id = ontology.type_from_category(&entry.category)?;
                 let ttl = ontology.get_type(type_id)?.ttl_days?;
                 let age_days = (now - entry.updated_at).num_seconds().max(0) as f32 / 86_400.0;
-                (age_days > ttl).then(|| (entry.id.clone(), age_days, type_id.to_string()))
+                if age_days <= ttl {
+                    return None;
+                }
+                if protected_evidence.contains(&entry.id) {
+                    retained_evidence += 1;
+                    return None;
+                }
+                Some((entry.id.clone(), age_days, type_id.to_string()))
             })
             .collect();
+        report.retained_evidence = retained_evidence;
         for (id, age_days, type_id) in candidates {
             let reason = format!("ttl elapsed: {type_id} idle {age_days:.1}d");
             if graph.archive_memory(&id, reason).is_some() {
@@ -6210,6 +6326,17 @@ impl MemoryManager {
                 }
             })
             .unwrap_or_else(|| evidence_ids.to_vec());
+
+        // Starting a skill is the "action" half of the loop. Touch the evidence
+        // that justified it so an in-use skill keeps its knowledge base alive
+        // even when those rows are never recalled as standalone memories.
+        if outcome == jcode_memory_types::actions::ActionOutcome::Started {
+            for id in &resolved {
+                if let Some(evidence) = graph.get_memory_mut(id) {
+                    evidence.touch();
+                }
+            }
+        }
 
         graph.memories.insert(mirror_id, mirror);
         for tag in ["skill-validated", "skill-invalidated"] {

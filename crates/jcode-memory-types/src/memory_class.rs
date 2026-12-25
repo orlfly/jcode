@@ -53,7 +53,13 @@ static CORE_MEMORY_CLASSES: LazyLock<BTreeMap<String, OntologyType>> = LazyLock:
                 half_life_days: 7.0,
                 access_boost: true,
             })
-            .with_ttl_days(14.0),
+            // Durable infrastructure coordinates (API base, host, port,
+            // deployment path) are re-derived across sessions but stay valid
+            // far longer than the old 14-day window. Live data showed roughly
+            // half of all env_fact rows archived by this TTL while the same
+            // facts were rediscovered repeatedly. Keep the fast half-life for
+            // prompt ranking, but give the hard archive a 30-day window.
+            .with_ttl_days(30.0),
     );
     types.insert(
         TYPE_CONTRACT.to_string(),

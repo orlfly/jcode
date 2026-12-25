@@ -1589,6 +1589,8 @@ pub enum MemorySubcommand {
         actions: Option<String>,
         new_action: Option<String>,
         max: usize,
+        min_confidence: Option<f32>,
+        min_similarity: Option<f32>,
         project: Option<String>,
         apply: bool,
         json: bool,
@@ -2253,6 +2255,8 @@ async fn run_memory_command_for_dir(
             actions,
             new_action,
             max,
+            min_confidence,
+            min_similarity,
             project,
             apply,
             json,
@@ -2323,6 +2327,8 @@ async fn run_memory_command_for_dir(
                     &actions,
                     project.as_deref(),
                     max,
+                    min_confidence,
+                    min_similarity,
                     apply,
                 )?;
                 if json {

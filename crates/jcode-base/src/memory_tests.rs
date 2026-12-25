@@ -1688,6 +1688,94 @@ fn ttl_sweep_exempts_link_nodes() {
 }
 
 #[test]
+fn ttl_sweep_retains_expired_skill_evidence() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/ttl-evidence");
+        let evidence_id = manager
+            .remember_project(backdated(
+                MemoryCategory::Observation,
+                "A procedure the installed skill depends on, recorded long ago",
+                200,
+            ))
+            .unwrap();
+
+        let mut mirror = MemoryEntry::new(
+            MemoryCategory::Observation,
+            "Skill `/ttl-evidence`: a pointer to an installed procedure.",
+        )
+        .with_id("skill:ttl-evidence");
+        mirror.artifact = Some(jcode_memory_types::ArtifactMetadata {
+            kind: "skill".to_string(),
+            declared_evidence: vec![evidence_id.clone()],
+            resolved_evidence: vec![evidence_id.clone()],
+            ..Default::default()
+        });
+        manager.remember_global(mirror).unwrap();
+
+        let report = manager.gc_expired_memories().expect("gc");
+        assert_eq!(report.archived, 0, "skill evidence must not be archived");
+        assert_eq!(report.retained_evidence, 1);
+        let evidence = manager
+            .load_project_graph()
+            .unwrap()
+            .get_memory(&evidence_id)
+            .cloned()
+            .expect("evidence present");
+        assert!(evidence.active, "evidence stays retrievable");
+        assert_eq!(
+            evidence.lifecycle.status,
+            crate::memory_types::MemoryStatus::Active
+        );
+    });
+}
+
+#[test]
+fn skill_invocation_touches_its_evidence() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/skill-invocation-touch");
+        let evidence_id = manager
+            .remember_project(backdated(
+                MemoryCategory::Observation,
+                "A procedure the installed skill depends on, recorded long ago",
+                200,
+            ))
+            .unwrap();
+        let before = manager
+            .load_project_graph()
+            .unwrap()
+            .get_memory(&evidence_id)
+            .cloned()
+            .expect("evidence")
+            .updated_at;
+
+        let mut mirror = MemoryEntry::new(
+            MemoryCategory::Observation,
+            "Skill `/touchy`: a pointer to an installed procedure.",
+        )
+        .with_id("skill:touchy");
+        mirror.artifact = Some(jcode_memory_types::ArtifactMetadata {
+            kind: "skill".to_string(),
+            declared_evidence: vec![evidence_id.clone()],
+            resolved_evidence: vec![evidence_id.clone()],
+            ..Default::default()
+        });
+        manager.remember_project(mirror).unwrap();
+
+        manager
+            .remember_skill_invocation("touchy")
+            .expect("invocation");
+        let after = manager
+            .load_project_graph()
+            .unwrap()
+            .get_memory(&evidence_id)
+            .cloned()
+            .expect("evidence")
+            .updated_at;
+        assert!(after > before, "invocation must touch its evidence");
+    });
+}
+
+#[test]
 fn deprecated_fact_type_still_maps_to_a_ttl_bearing_type() {
     // v1 `fact` is aliased to `observation` (90d TTL), so old rows converge too.
     with_temp_home(|_| {
@@ -1938,18 +2026,30 @@ cargo test --profile selfdev
         let selected = manager
             .l1_relevant("Attribute bottlenecks to concrete components", 6)
             .unwrap();
-        let ids: Vec<&str> = selected.iter().map(|entry| entry.id.as_str()).collect();
-        let root = ids
-            .iter()
-            .position(|id| *id == "skill:indexed-opt")
-            .expect("root pointer selected");
-        let part = ids
-            .iter()
-            .position(|id| id.starts_with("skill:indexed-opt::"))
-            .expect("part selected");
         assert!(
-            root < part,
-            "root must be injected before its part: {ids:?}"
+            selected
+                .iter()
+                .all(|entry| !entry.id.starts_with("skill:")),
+            "automatic L1 recall must not select artifact link nodes: {:?}",
+            selected.iter().map(|entry| &entry.id).collect::<Vec<_>>()
+        );
+        let hinted = manager.l1_relevance_result("Attribute bottlenecks to concrete components");
+        let prompt = hinted.prompt.expect("skill hint");
+        assert!(
+            prompt.contains("# Available Skill"),
+            "matching skill must still produce one bounded hint: {prompt}"
+        );
+        assert!(
+            hinted
+                .selected_entries
+                .iter()
+                .all(|entry| !entry.id.contains("::")),
+            "the hint must not publish skill parts: {:?}",
+            hinted
+                .selected_entries
+                .iter()
+                .map(|entry| &entry.id)
+                .collect::<Vec<_>>()
         );
     });
 }
@@ -2637,18 +2737,23 @@ fn l1_hint_appends_pointer_when_other_entries_selected() {
             "accepting work through /api-api-task-param mentions /api/task/claim",
         );
         let prompt = result.prompt.expect("prompt present");
-        // The mirror wins its own L1 selection (its anchor head is literally in
-        // the query) and is surfaced as a normal observation row; the hint
-        // path only fires for un-selected mirrors, which anchor queries never
-        // produce. Assert the behavior that actually ships: both entries
-        // present, prompt bounded.
-        assert_eq!(result.selected_entries.len(), 2);
+        // Only the real memory occupies a recall slot. The skill stays a
+        // bounded pointer appended to the prompt, never a selectable row.
+        assert_eq!(result.selected_entries.len(), 1);
+        assert!(
+            !result.selected_entries[0].id.starts_with("skill:"),
+            "selected entry must be a real memory: {prompt}"
+        );
         assert!(
             result
                 .selected_entries
                 .iter()
-                .any(|entry| entry.id == "skill:api-api-task-param"),
-            "mirror surfaced as a selectable row: {prompt}"
+                .all(|entry| !entry.id.contains("::")),
+            "skill parts must not be published: {prompt}"
+        );
+        assert!(
+            prompt.contains("# Available Skill"),
+            "skill pointer line present: {prompt}"
         );
         assert!(
             prompt.contains("api-api-task-param"),
@@ -3431,7 +3536,7 @@ fn ontology_patch_persists_migrates_and_rolls_back() {
         let base = manager.stored_ontology(OntologyScope::Project).unwrap();
         assert_eq!(
             base.get_type("env_fact").unwrap().ttl_days,
-            Some(14.0),
+            Some(30.0),
             "core classes stay code-defined"
         );
 
@@ -3613,7 +3718,7 @@ fn legacy_core_type_snapshot_is_normalized_not_adopted() {
         assert!(!effective.types.contains_key("env_fact"));
         assert_eq!(
             effective.get_type("env_fact").unwrap().ttl_days,
-            Some(14.0),
+            Some(30.0),
             "the code-defined class wins over the stale snapshot"
         );
     });
@@ -3829,7 +3934,7 @@ fn project_patch_writes_overlay_diff_and_rolls_back() {
             .apply_ontology_patch(OntologyScope::Global, &add_patch, false)
             .expect("add patch applies");
         let base = manager.stored_ontology(OntologyScope::Project).unwrap();
-        assert_eq!(base.get_type("env_fact").unwrap().ttl_days, Some(14.0));
+        assert_eq!(base.get_type("env_fact").unwrap().ttl_days, Some(30.0));
         assert_eq!(base.types["acme.flow"].ttl_days, Some(10.0));
         let rule_patch = OntologyPatch {
             base_id: base.id.clone(),
@@ -3901,7 +4006,7 @@ fn project_patch_writes_overlay_diff_and_rolls_back() {
         );
         let restored = manager.stored_ontology(OntologyScope::Project).unwrap();
         assert_eq!(restored.types["acme.flow"].ttl_days, Some(10.0));
-        assert_eq!(restored.get_type("env_fact").unwrap().ttl_days, Some(14.0));
+        assert_eq!(restored.get_type("env_fact").unwrap().ttl_days, Some(30.0));
     });
 }
 
@@ -4245,8 +4350,12 @@ fn review_batch_accept_is_dry_by_default_and_respects_limit() {
             assert!(manager.remember_project_governed(entry).unwrap().is_pending_review());
         }
         let actions = vec!["insert".to_string()];
+        let filtered = manager
+            .accept_reviews_batch(&actions, None, 10, Some(0.5), None, false)
+            .expect("filtered dry run");
+        assert_eq!(filtered.selected, 0, "0.4 candidates must not pass 0.5");
         let dry = manager
-            .accept_reviews_batch(&actions, None, 10, false)
+            .accept_reviews_batch(&actions, None, 10, None, None, false)
             .expect("dry run");
         assert_eq!(dry.pending, 2);
         assert_eq!(dry.selected, 2);
@@ -4262,7 +4371,7 @@ fn review_batch_accept_is_dry_by_default_and_respects_limit() {
         );
 
         let applied = manager
-            .accept_reviews_batch(&actions, None, 1, true)
+            .accept_reviews_batch(&actions, None, 1, None, None, true)
             .expect("apply one");
         assert_eq!(applied.accepted, 1);
         assert_eq!(applied.by_action.get("insert"), Some(&1));
@@ -4351,12 +4460,25 @@ fn batch_change_gate_uses_absolute_and_share_thresholds() {
 }
 
 #[test]
-fn forced_batch_gate_parks_even_a_high_confidence_write() {
+fn forced_batch_gate_parks_a_high_confidence_mutation() {
     with_temp_home(|_| {
         let manager = MemoryManager::new().with_project_dir("/review-batch-gate");
+        manager
+            .remember_project(
+                MemoryEntry::new(
+                    MemoryCategory::Observation,
+                    "The staging cluster restarts nightly at 02:00",
+                )
+                .with_provenance(
+                    ProvenanceRecord::new("session_test", ExtractionMethod::LlmExtraction)
+                        .with_confidence(0.99)
+                        .with_locator("session:test"),
+                ),
+            )
+            .unwrap();
         let entry = MemoryEntry::new(
             MemoryCategory::Observation,
-            "A batch of inferred observations needs review",
+            "The staging cluster restarts nightly at 02:00 UTC",
         )
         .with_provenance(
             ProvenanceRecord::new("session_test", ExtractionMethod::LlmExtraction)
@@ -4375,7 +4497,53 @@ fn forced_batch_gate_parks_even_a_high_confidence_write() {
         assert_eq!(pending.len(), 1);
         assert!(pending[0].gates.contains(&ConfirmationGate::BatchChange));
         assert!(pending[0].reason.contains("G4"));
-        assert_eq!(manager.load_project_graph().unwrap().memory_count(), 0);
+        assert_eq!(manager.load_project_graph().unwrap().memory_count(), 1);
+    });
+}
+
+#[test]
+fn forced_batch_gate_does_not_park_additive_inserts() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/review-batch-additive");
+        // Deliberately unrelated statements: near-identical texts would
+        // reconcile into `Reinforce`, which is a mutation and still needs G4.
+        let statements = [
+            "The staging cluster restarts nightly at 02:00",
+            "Kaneo returns a 1.4MB project payload, so curl times out early",
+            "An nginx bind mount keeps the old inode until the container restarts",
+            "Maven cannot build a Java 17 release on the host toolchain",
+            "GitLab personal tokens expire and merge requests need a web session",
+            "pandoc converts the report to docx with a reference document",
+        ];
+        for (index, statement) in statements.iter().enumerate() {
+            let entry = MemoryEntry::new(
+                MemoryCategory::Observation,
+                *statement,
+            )
+            .with_provenance(
+                ProvenanceRecord::new("session_test", ExtractionMethod::LlmExtraction)
+                    .with_confidence(0.99)
+                    .with_locator("session:test"),
+            );
+            let outcome = manager
+                .remember_project_governed_with_policy(
+                    entry,
+                    &[ConfirmationGate::BatchChange],
+                    Some("extraction batch exceeds the G4 threshold"),
+                )
+                .unwrap();
+            assert!(
+                !outcome.is_pending_review(),
+                "additive insert {index} must not be parked: {outcome:?}"
+            );
+        }
+        assert_eq!(manager.load_project_graph().unwrap().memory_count(), 6);
+        assert!(
+            manager
+                .list_reviews(Some(ReviewStatus::Pending))
+                .unwrap()
+                .is_empty()
+        );
     });
 }
 
@@ -5140,6 +5308,25 @@ fn extraction_source_ignores_single_confidence_outlier() {
         }
         let health = manager.extraction_health().expect("health");
         assert!(!health.paused, "{:?}", health.pause_reason);
+    });
+}
+
+#[test]
+fn extraction_source_ignores_zero_candidate_batches() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new_test();
+        for (candidates, confidence) in [(5, 0.95), (5, 0.95), (0, 0.0), (0, 0.0)] {
+            manager
+                .record_extraction_batch("session", candidates, candidates, 0, 0, confidence, 0.0)
+                .expect("batch");
+        }
+        let health = manager.extraction_health().expect("health");
+        assert!(
+            !health.paused,
+            "zero-candidate batches are not low confidence: {:?}",
+            health.pause_reason
+        );
+        assert_eq!(health.pause_kind, None);
     });
 }
 
@@ -6378,14 +6565,28 @@ fn explicit_bridge_stitches_project_and_global_paths() {
                 &["relates_to".to_string()],
             )
             .expect("filtered bridge path");
-        assert!(
-            filtered.paths.iter().all(|path| {
-                path.edges
+        // A strict result must honor the relation allow-list. Once the query
+        // ladder relaxes that filter, the bridge may reappear, but the outcome
+        // must say which constraint was relaxed so callers can tell the two
+        // apart.
+        if filtered.relaxations.is_empty() {
+            assert!(
+                filtered.paths.iter().all(|path| {
+                    path.edges
+                        .iter()
+                        .all(|edge| !matches!(edge.kind, crate::memory_graph::EdgeKind::Bridge))
+                }),
+                "{filtered:?}"
+            );
+        } else {
+            assert!(
+                filtered
+                    .relaxations
                     .iter()
-                    .all(|edge| !matches!(edge.kind, crate::memory_graph::EdgeKind::Bridge))
-            }),
-            "{filtered:?}"
-        );
+                    .any(|relaxation| relaxation.contains("relations")),
+                "a relaxed result must name the relation filter: {filtered:?}"
+            );
+        }
 
         assert!(manager.unlink_bridge(&bridge.id).expect("unlink"));
         let after = manager
