@@ -164,6 +164,11 @@ Both halves are implemented:
 - SQLite backend (default, `sqlite-gvec`): `~/.jcode/memory/backend-sqlite/gvec.sqlite`,
   one graph per project hash plus a global graph, `jcode_fts_*` index tables,
   `jcode_graph_meta` for last-saved provenance.
+- The replace-all `save()` path runs inside `BEGIN IMMEDIATE` / `COMMIT`. It
+  drops every node and edge before rewriting a store, so a non-transactional
+  failure halfway through truncated two stores by 346 active memories during a
+  maintenance pass. A failed save now rolls back and leaves the previous
+  snapshot intact.
 - Legacy JSON layout (`memory/global.json`,
   `memory/projects/<hash>.json`) is still readable; a one-time migration
   imports a non-empty JSON store into an empty SQLite one and renames the
