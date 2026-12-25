@@ -1868,6 +1868,25 @@ fn locator_backfill_uses_reinforcement_then_source() {
 }
 
 #[test]
+fn health_does_not_count_skill_invocation_logs_as_memories() {
+    with_temp_home(|_| {
+        let manager = MemoryManager::new().with_project_dir("/invocation-health");
+        manager
+            .remember_skill_invocation("invoked-skill")
+            .expect("invocation");
+        let report = manager.health_report().expect("health");
+        assert_eq!(
+            report.memories, 0,
+            "a skill invocation is an execution log, not user knowledge"
+        );
+        assert_eq!(
+            report.missing_locator, 0,
+            "invocation rows have no locator by design and must not be a gap"
+        );
+    });
+}
+
+#[test]
 fn duplicate_merge_archives_exact_duplicate_and_moves_edges() {
     with_temp_home(|_| {
         let manager = MemoryManager::new().with_project_dir("/duplicate-merge");

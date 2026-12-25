@@ -3538,7 +3538,9 @@ impl MemoryManager {
         report.stores = self.for_each_store(|_key, graph| {
             let mut changed = false;
             for entry in graph.memories.values_mut() {
-                if jcode_memory_types::is_link_id(&entry.id) {
+                if jcode_memory_types::is_link_id(&entry.id)
+                    || entry.id.starts_with("skill-invocation:")
+                {
                     continue;
                 }
                 let Some(provenance) = entry.provenance.as_ref() else {
@@ -3587,6 +3589,7 @@ impl MemoryManager {
                 std::collections::HashMap::new();
             for entry in graph.memories.values() {
                 if jcode_memory_types::is_link_id(&entry.id)
+                    || entry.id.starts_with("skill-invocation:")
                     || !entry.active
                     || entry.lifecycle.status != jcode_memory_types::MemoryStatus::Active
                 {
@@ -3996,10 +3999,13 @@ impl MemoryManager {
         let mut contents: HashMap<String, usize> = HashMap::new();
         let visited = self.for_each_store(|key, graph| {
             for entry in graph.all_memories() {
-                // Skill/goal mirrors are link nodes, not user memories. They
-                // have no provenance or locator by design, so counting them
-                // inflated every provenance gap and type distribution.
-                if jcode_memory_types::is_link_id(&entry.id) {
+                // Skill/goal mirrors are link nodes and `skill-invocation:` rows
+                // are execution logs, not user memories. They have no locator by
+                // design, so counting them inflated every provenance gap and
+                // type distribution.
+                if jcode_memory_types::is_link_id(&entry.id)
+                    || entry.id.starts_with("skill-invocation:")
+                {
                     continue;
                 }
                 report.memories += 1;

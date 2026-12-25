@@ -241,9 +241,12 @@ policy before mutating a graph:
   already exists; it never overwrites an existing memory.
   `jcode memory review prune-stale [--apply]` rejects only those already-applied
   or missing-target items and changes no memory graph.
-- `jcode memory health` reports type distribution, contradictions, duplicate
-  subjects, missing provenance/locators, review backlog and extraction source
-  health. `jcode memory source status|resume` controls the extraction pause.
+- `jcode memory health` reports type distribution, contradictions,
+  `duplicate_contents` (true merge targets), `duplicate_subjects` (shared
+  anchors, not duplicates), missing provenance/locators, review backlog and
+  extraction source health. Link mirrors and `skill-invocation:` execution logs
+  are excluded, so their missing locators do not look like knowledge gaps.
+  `jcode memory source status|resume` controls the extraction pause.
   A confidence pause requires two consecutive degraded non-empty batches, so
   neither one low-confidence transcript nor an empty transcript stops
   extraction. A paused source probes again after six hours, and a successful
