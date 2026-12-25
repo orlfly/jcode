@@ -649,6 +649,14 @@ pub struct AgentsConfig {
     /// scope gate. Independent of ambient mode. Default: true.
     #[serde(default = "default_memory_background_generalize")]
     pub memory_background_generalize: bool,
+    /// Persist the per-session engineering graph used by `memory path`.
+    ///
+    /// The graph costs a full extraction plus a SQLite write at every finalize
+    /// and compaction. Live data showed zero path queries over 93 sessions and
+    /// a 386 MB store, so it is opt-in until the query side has consumers.
+    /// Env: `JCODE_MEMORY_ENGINEERING_GRAPH`.
+    #[serde(default = "default_memory_engineering_graph")]
+    pub memory_engineering_graph: bool,
     /// Legacy setting, retained for config compatibility. Jev recall ignores it.
     #[serde(default = "default_memory_rerank_cadence")]
     pub memory_rerank_cadence: usize,
@@ -727,6 +735,10 @@ fn default_memory_background_generalize() -> bool {
     true
 }
 
+fn default_memory_engineering_graph() -> bool {
+    false
+}
+
 fn default_memory_rerank_cadence() -> usize {
     3
 }
@@ -757,6 +769,7 @@ impl Default for AgentsConfig {
             memory_sidecar_enabled: default_memory_sidecar_enabled(),
             memory_l1_recall: default_memory_l1_recall(),
             memory_background_generalize: default_memory_background_generalize(),
+            memory_engineering_graph: default_memory_engineering_graph(),
             memory_rerank_cadence: default_memory_rerank_cadence(),
             memory_rerank_votes: default_memory_rerank_votes(),
             memory_rerank_min_agree: default_memory_rerank_min_agree(),

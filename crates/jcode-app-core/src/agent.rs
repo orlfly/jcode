@@ -236,6 +236,9 @@ pub struct Agent {
 
 /// Persist one extraction and merge it with facts routed at earlier checkpoints.
 fn persist_engineering_episode(session_id: &str, working_dir: Option<&str>, messages: &[Message]) {
+    if !crate::config::config().agents.memory_engineering_graph {
+        return;
+    }
     let extraction = jcode_base::engineering_episode::extract_engineering_episode(
         session_id,
         messages,
