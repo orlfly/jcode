@@ -47,13 +47,30 @@ the previous one.")
 (defun jcode-emacs-info--posframe-poshandler (info)
   "Position the info posframe near the parent frame's top-right corner.
 Computes integer pixel coordinates directly from INFO, avoiding any
-reliance on posframe's builtin corner poshandlers."
+reliance on posframe's builtin corner poshandlers.  When a jcode side
+window is visible, anchor the posframe to its left edge instead."
   (let* ((frame-w (plist-get info :parent-frame-width))
          (frame-h (plist-get info :parent-frame-height))
          (w (plist-get info :posframe-width))
-         (x (max 8 (- frame-w w 8)))
+         (side-w (jcode-emacs-info--side-window-pixel-width))
+         (right-x (if (> side-w 0) (- frame-w side-w 8) (- frame-w 8)))
+         (x (max 8 (- right-x w)))
          (y (min 40 (max 8 (/ frame-h 20)))))
     (cons x y)))
+
+(defun jcode-emacs-info--side-window-pixel-width ()
+  "Return the pixel width of the visible jcode side window, or 0."
+  (let ((win (and (fboundp 'jcode-emacs-side-window--window)
+                  (jcode-emacs-side-window--window))))
+    (if (and (window-live-p win)
+             (eq (window-frame win) (selected-frame)))
+        (let* ((edges (window-pixel-edges win))
+               (left (nth 0 edges))
+               (right (nth 2 edges)))
+          (if (< left (frame-pixel-width))
+              (- right left)
+            0))
+      0)))
 
 (defun jcode-emacs-info--posframe-available-p ()
   "Return non-nil when posframe can be used to show info windows."
@@ -252,9 +269,14 @@ window split so the content remains visible.  Returns BUF."
     (jcode-emacs-info--posframe-hide))
   (let* ((text (with-current-buffer buf (buffer-string)))
          (lines (split-string text "\n" t))
-         ;; Half the selected frame's width, clamped to a sane range.
+         ;; Content-driven width, clamped to a narrow floating card.
+         (content-cols (apply #'max 24
+                              (mapcar (lambda (line)
+                                        (+ (string-width line) 3))
+                                      lines)))
          (frame-cols (or (ignore-errors (frame-width)) 120))
-         (half-cols (max 30 (min 100 (/ frame-cols 2))))
+         (max-cols (min 48 (max 24 (/ frame-cols 3))))
+         (width (min max-cols content-cols))
          ;; Height follows content, clamped to what fits the frame.
          (frame-rows (or (ignore-errors (frame-height)) 40))
          (max-rows (max 8 (- frame-rows 4)))
@@ -265,8 +287,8 @@ window split so the content remains visible.  Returns BUF."
            buf
            :position (cons 0 0)
            :poshandler #'jcode-emacs-info--posframe-poshandler
-           :min-width half-cols
-           :max-width half-cols
+           :min-width width
+           :max-width max-cols
            :min-height height
            :max-height max-rows
            :border-width 1
@@ -327,6 +349,8 @@ body without a redundant title or session id preamble."
                     (/ (* used 100) cap)))
          (dir (jcode-emacs--session-working-dir session))
          (branch (jcode-emacs-info--git-branch dir))
+         (bg-summary (if (fboundp 'jcode-emacs-tools-background-summary)
+                         (jcode-emacs-tools-background-summary session)))
          (lines
           (append
            ;; Runtime rows (mirrors TUI Runtime section)
@@ -351,6 +375,9 @@ body without a redundant title or session id preamble."
                                          (directory-file-name dir)))
                                    "-")
                     (if branch (format "   %s" branch) "")))
+           ;; Background tasks (TUI ⏳ compact section)
+           (when (and (stringp bg-summary) (not (string-empty-p bg-summary)))
+             (list (concat "⏳ " bg-summary)))
            ;; Todos section (TUI-style compact counts + pending items)
            (when todos
              (cons
@@ -431,7 +458,8 @@ window, `no-select' does not move focus, `none' only updates the buffer."
 ;;; Memory
 
 (defun jcode-emacs-info--format-memory (session result)
-  "Render memory runtime-command RESULT for SESSION."
+  "Render memory runtime-command RESULT for SESSION.
+TUI-aligned: a compact status line plus readable message/data."
   (let* ((data (jcode-emacs-info--get result "data"))
          (message (jcode-emacs-info--get result "message"))
          (activity (jcode-emacs-info--get data "activity"))
@@ -439,28 +467,30 @@ window, `no-select' does not move focus, `none' only updates the buffer."
          (session-activity (jcode-emacs-info--get activity "session"))
          (injections (jcode-emacs-info--get session-activity "memory_injections"))
          (messages (jcode-emacs-info--get session-activity "messages"))
+         (pipeline (jcode-emacs-info--get data "pipeline_active"))
+         (enabled (jcode-emacs-info--get data "enabled"))
+         (status (cond
+                  ((jcode-emacs-info--truthy pipeline) "working")
+                  ((jcode-emacs-info--truthy enabled) "idle")
+                  (t "disabled")))
          (lines
           (list
-           "# Memory"
-           (format "Session: %s" (or (jcode-emacs--session-id session) ""))
-           (format "Command: %s" (or (jcode-emacs-info--get result "command") "memory"))
-           (format "Enabled: %s" (jcode-emacs-info--value (jcode-emacs-info--get data "enabled")))
-           (format "Pipeline active: %s"
-                   (jcode-emacs-info--value (jcode-emacs-info--get data "pipeline_active")))
-           (format "Agent memory_enabled: %s"
-                   (jcode-emacs-info--value (jcode-emacs-info--get agent "memory_enabled")))
-           (format "Memory injections: %s"
-                   (jcode-emacs-info--value (jcode-emacs-info--get injections "count")))
-           (format "Session messages: %s"
+           (format "🧠 memory · %s" status)
+           (format "Injections: %s   Messages: %s"
+                   (jcode-emacs-info--value (jcode-emacs-info--get injections "count"))
                    (jcode-emacs-info--value (jcode-emacs-info--get messages "count")))
            ""
-           "## Message"
            (let ((m (if (stringp message) message "")))
              (if (string-empty-p m) "(empty)" m))
            ""
-           "## Data"
+           "── data ──"
            (jcode-emacs-info--json data))))
     (concat (mapconcat #'identity lines "\n") "\n")))
+
+(defun jcode-emacs-info--truthy (value)
+  "Return non-nil for JSON truthy VALUE."
+  (and (not (memq value '(nil :false :json-false false)))
+       (not (equal value "false"))))
 
 (defun jcode-emacs-info--render-memory-error (session notice)
   "Render a readable memory error NOTICE for SESSION."

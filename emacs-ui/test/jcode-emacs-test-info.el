@@ -63,6 +63,9 @@
                 (jcode-emacs--session-side-panel session)
                 (jcode-emacs-test-info--ht
                  "pages" (list (jcode-emacs-test-info--ht "title" "p1"))))
+          (puthash "t1"
+                   (list :summary "task-a" :status "running")
+                   (jcode-emacs--session-background-tasks session))
           (setf (jcode-emacs--connection-capabilities conn)
                 '("sessions" "runtime_commands" "runtime_info"))
           (jcode-emacs-info-handle-runtime-info
@@ -83,7 +86,8 @@
                 (should (string-match-p "Auth: oauth (me@example)" text))
                 (should (string-match-p "Ctx: 12k / 200k (6%)" text))
                 (should (string-match-p "Todos: 1 done / 2 total" text))
-                (should (string-match-p "○ " text))))))
+                (should (string-match-p "○ " text))
+                (should (string-match-p "⏳ " text))))))
       (jcode-emacs-test-info--cleanup-buffers)
       (jcode-emacs-test--cleanup ctx))))
 
@@ -126,12 +130,11 @@
             (let ((text (with-current-buffer jcode-emacs-info-memory-buffer-name
                           (buffer-string))))
               (should (string-match-p "Memory on" text))
-              (should (string-match-p "Enabled: true" text))
-              (should (string-match-p "Pipeline active: false" text))
-              (should (string-match-p "Agent memory_enabled: true" text))
-              (should (string-match-p "Memory injections: 2" text))
-              (should (string-match-p "Session messages: 7" text))
-              (should (string-match-p "\"enabled\"" text)))))
+              (should (string-match-p "🧠 memory · idle" text))
+              (should (string-match-p "Injections: 2" text))
+              (should (string-match-p "Messages: 7" text))
+              (should (string-match-p "── data ──" text))
+              (should (string-match-p "\\\"enabled\\\"" text)))))
       (jcode-emacs-test-info--cleanup-buffers)
       (jcode-emacs-test--cleanup ctx))))
 
