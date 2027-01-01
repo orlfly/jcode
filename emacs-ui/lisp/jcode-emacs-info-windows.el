@@ -45,32 +45,45 @@ the previous one.")
 (declare-function posframe-hide "posframe")
 
 (defun jcode-emacs-info--posframe-poshandler (info)
-  "Position the info posframe near the parent frame's top-right corner.
-Computes integer pixel coordinates directly from INFO, avoiding any
-reliance on posframe's builtin corner poshandlers.  When a jcode side
-window is visible, anchor the posframe to its left edge instead."
+  "Position the info posframe at the transcript window's right edge.
+The transcript (chat) window of the current session is the anchor:
+the posframe's right edge hugs the transcript window's right edge,
+regardless of how the frame layout changes.  Falls back to the
+selected window, then to the frame's top-right corner."
   (let* ((frame-w (plist-get info :parent-frame-width))
          (frame-h (plist-get info :parent-frame-height))
          (w (plist-get info :posframe-width))
-         (side-w (jcode-emacs-info--side-window-pixel-width))
-         (right-x (if (> side-w 0) (- frame-w side-w 8) (- frame-w 8)))
-         (x (max 8 (- right-x w)))
-         (y (min 40 (max 8 (/ frame-h 20)))))
+         (anchor (jcode-emacs-info--anchor-window-right-x))
+         (x (max 8 (- (or anchor (- frame-w 8)) w)))
+         (y (let ((top (jcode-emacs-info--anchor-window-top-y)))
+              (if top
+                  (min (max 0 top) (max 0 (- frame-h 100)))
+                (min 40 (max 8 (/ frame-h 20)))))))
     (cons x y)))
 
-(defun jcode-emacs-info--side-window-pixel-width ()
-  "Return the pixel width of the visible jcode side window, or 0."
-  (let ((win (and (fboundp 'jcode-emacs-side-window--window)
-                  (jcode-emacs-side-window--window))))
-    (if (and (window-live-p win)
-             (eq (window-frame win) (selected-frame)))
-        (let* ((edges (window-pixel-edges win))
-               (left (nth 0 edges))
-               (right (nth 2 edges)))
-          (if (< left (frame-pixel-width))
-              (- right left)
-            0))
-      0)))
+(defun jcode-emacs-info--transcript-window ()
+  "Return the window showing the current session's transcript, or nil."
+  (when (fboundp 'jcode-emacs-session-current)
+    (let ((session (jcode-emacs-session-current)))
+      (when (jcode-emacs--session-p session)
+        (let ((buf (jcode-emacs--session-buffer session)))
+          (when (and (buffer-live-p buf)
+                     (window-live-p (get-buffer-window buf)))
+            (get-buffer-window buf)))))))
+
+(defun jcode-emacs-info--anchor-window-right-x ()
+  "Return the anchor window's right edge in pixels, or nil."
+  (let ((win (or (jcode-emacs-info--transcript-window)
+                 (selected-window))))
+    (when (window-live-p win)
+      (nth 2 (window-pixel-edges win)))))
+
+(defun jcode-emacs-info--anchor-window-top-y ()
+  "Return the anchor window's top edge in pixels, or nil."
+  (let ((win (or (jcode-emacs-info--transcript-window)
+                 (selected-window))))
+    (when (window-live-p win)
+      (nth 1 (window-pixel-edges win)))))
 
 (defun jcode-emacs-info--posframe-available-p ()
   "Return non-nil when posframe can be used to show info windows."
