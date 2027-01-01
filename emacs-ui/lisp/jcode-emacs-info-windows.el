@@ -43,7 +43,7 @@ the previous one.")
 
 (declare-function posframe-show "posframe")
 (declare-function posframe-hide "posframe")
-(declare-function posframe-poshandler-frame-corner "posframe")
+(declare-function posframe-poshandler-frame-top-right-corner "posframe")
 
 (defun jcode-emacs-info--posframe-available-p ()
   "Return non-nil when posframe can be used to show info windows."
@@ -252,8 +252,8 @@ window split so the content remains visible.  Returns BUF."
         (progn
           (posframe-show
            buf
-           :position '(0.97 0.05)
-           :poshandler #'posframe-poshandler-frame-corner
+           :position '(0 0)
+           :poshandler #'posframe-poshandler-frame-top-right-corner
            :min-width width
            :min-height height
            :max-width 100
