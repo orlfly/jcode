@@ -352,7 +352,7 @@
                       (push buf shown)))
                    ((symbol-function 'posframe-hide)
                     (lambda (&rest _) t))
-                   ((symbol-function 'posframe-poshandler-frame-top-right-corner)
+                   ((symbol-function 'jcode-emacs-info--posframe-poshandler)
                     (lambda (&rest _) nil))
                    ((symbol-function 'display-graphic-p) (lambda (&optional _) t))
                    (jcode-emacs-use-posframe t))

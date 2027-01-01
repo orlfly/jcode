@@ -43,7 +43,18 @@ the previous one.")
 
 (declare-function posframe-show "posframe")
 (declare-function posframe-hide "posframe")
-(declare-function posframe-poshandler-frame-top-right-corner "posframe")
+
+(defun jcode-emacs-info--posframe-poshandler (info)
+  "Position the info posframe near the parent frame's top-right corner.
+Computes integer pixel coordinates directly from INFO, avoiding any
+reliance on posframe's builtin corner poshandlers."
+  (let* ((frame-w (plist-get info :parent-frame-width))
+         (frame-h (plist-get info :parent-frame-height))
+         (w (plist-get info :posframe-width))
+         (h (plist-get info :posframe-height))
+         (x (max 8 (- frame-w w 8)))
+         (y (min 40 (max 8 (/ frame-h 20)))))
+    (cons x y)))
 
 (defun jcode-emacs-info--posframe-available-p ()
   "Return non-nil when posframe can be used to show info windows."
@@ -252,8 +263,8 @@ window split so the content remains visible.  Returns BUF."
         (progn
           (posframe-show
            buf
-           :position '(0 0)
-           :poshandler #'posframe-poshandler-frame-top-right-corner
+           :position (cons 0 0)
+           :poshandler #'jcode-emacs-info--posframe-poshandler
            :min-width width
            :min-height height
            :max-width 100
