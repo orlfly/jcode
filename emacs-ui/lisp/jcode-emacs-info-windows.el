@@ -51,7 +51,6 @@ reliance on posframe's builtin corner poshandlers."
   (let* ((frame-w (plist-get info :parent-frame-width))
          (frame-h (plist-get info :parent-frame-height))
          (w (plist-get info :posframe-width))
-         (h (plist-get info :posframe-height))
          (x (max 8 (- frame-w w 8)))
          (y (min 40 (max 8 (/ frame-h 20)))))
     (cons x y)))
@@ -253,22 +252,23 @@ window split so the content remains visible.  Returns BUF."
     (jcode-emacs-info--posframe-hide))
   (let* ((text (with-current-buffer buf (buffer-string)))
          (lines (split-string text "\n" t))
-         (width (max 40 (min 100
-                             (apply #'max 40
-                                    (mapcar (lambda (line)
-                                              (+ (string-width line) 2))
-                                            lines)))))
-         (height (min 30 (max 6 (length lines)))))
+         ;; Half the selected frame's width, clamped to a sane range.
+         (frame-cols (or (ignore-errors (frame-width)) 120))
+         (half-cols (max 30 (min 100 (/ frame-cols 2))))
+         ;; Height follows content, clamped to what fits the frame.
+         (frame-rows (or (ignore-errors (frame-height)) 40))
+         (max-rows (max 8 (- frame-rows 4)))
+         (height (min max-rows (max 4 (+ 2 (length lines))))))
     (condition-case err
         (progn
           (posframe-show
            buf
            :position (cons 0 0)
            :poshandler #'jcode-emacs-info--posframe-poshandler
-           :min-width width
+           :min-width half-cols
+           :max-width half-cols
            :min-height height
-           :max-width 100
-           :max-height 30
+           :max-height max-rows
            :border-width 1
            :border-color "gray40"
            :internal-border-width 1
@@ -293,7 +293,10 @@ and `none' leaves display untouched."
 ;;; Overview
 
 (defun jcode-emacs-info--format-overview (session)
-  "Render SESSION state into the overview text."
+  "Render SESSION state into the overview text.
+Mirrors the TUI Overview widget's rotating sections: Runtime rows,
+memory, todos and context usage.  Returns a TUI-style plain-text
+body without a redundant title or session id preamble."
   (let* ((conn (jcode-emacs--session-connection session))
          (usage (jcode-emacs--session-usage session))
          (cap (jcode-emacs--session-context-cap session))
@@ -310,69 +313,78 @@ and `none' leaves display untouched."
                         (member (jcode-emacs-info--get todo "status")
                                 '("completed" "done" "cancelled")))
                       todos))
-         (side (jcode-emacs--session-side-panel session))
-         (pages (append (jcode-emacs-info--get side "pages") nil))
          (runtime (jcode-emacs--session-runtime-info session))
-         (routes (append (jcode-emacs-info--get runtime "routes") nil))
          (caps (jcode-emacs--connection-capabilities conn))
-         (title (or (jcode-emacs--session-display-title session) "未命名"))
          (model (or (jcode-emacs-info--get runtime "model")
                     (jcode-emacs--session-model session)))
          (provider (or (jcode-emacs-info--get runtime "provider")
                        (jcode-emacs--session-provider session)))
          (effort (or (jcode-emacs-info--get runtime "reasoning_effort")
                      (jcode-emacs--session-reasoning-effort session)))
+         (auth (jcode-emacs-info--get runtime "auth_method"))
+         (acct (jcode-emacs-info--get runtime "account_label"))
+         (ctx-pct (when (and (numberp used) (numberp cap) (> cap 0))
+                    (/ (* used 100) cap)))
+         (dir (jcode-emacs--session-working-dir session))
+         (branch (jcode-emacs-info--git-branch dir))
          (lines
-          (list
-           "# Overview"
-           (format "Session: %s" (or (jcode-emacs--session-id session) ""))
-           (format "Title: %s" title)
-           (format "Working dir: %s"
-                   (propertize
-                    (or (jcode-emacs--session-working-dir session) "-")
-                    'face 'jcode-emacs-link-face))
-           (let ((status (or (jcode-emacs--session-status session) "idle")))
-             (format "Status: %s %s"
-                     (propertize
-                      (jcode-emacs-panels--status-glyph status)
-                      'face (jcode-emacs-panels--status-face status))
-                     status))
-           (format "Connection phase: %s"
-                   (or (jcode-emacs--session-connection-phase session) "-"))
-           (format "Model: %s"
-                   (cond
-                    ((and provider model) (format "%s/%s" provider model))
-                    (model model)
-                    (t "-")))
-           (format "Reasoning effort: %s" (or effort "-"))
-           (format "Auth: %s%s"
-                   (or (jcode-emacs-info--get runtime "auth_method") "-")
-                   (let ((acct (jcode-emacs-info--get runtime "account_label")))
-                     (if (and (stringp acct) (not (string-empty-p acct)))
-                         (format " (%s)" acct)
-                       "")))
-           (format "Context: %s / %s"
-                   (if (numberp used) (jcode-emacs-panels--format-tokens used) "-")
-                   (if (numberp cap) (jcode-emacs-panels--format-tokens cap) "-"))
-           (format "Todos: %d done / %d total" done-count (length todos))
-           (format "Side panel: %d page(s)" (length pages))
-           (format "Runtime routes: %d%s" (length routes)
-                   (if routes
-                       (concat " [" (mapconcat
-                                     (lambda (route)
-                                       (let ((p (jcode-emacs-info--get route "provider"))
-                                             (m (jcode-emacs-info--get route "model")))
-                                         (cond
-                                          ((and p m) (format "%s/%s" p m))
-                                          (m m)
-                                          (p p)
-                                          (t "?"))))
-                                     routes ", ") "]")
-                     ""))
-           (format "Capabilities: %s"
-                   (if caps (mapconcat #'identity caps ", ") "(none)"))
-           (format "Last error: %s" (or (jcode-emacs--session-last-error session) "-")))))
+          (append
+           ;; Runtime rows (mirrors TUI Runtime section)
+           (list
+            (concat "◆ " (cond
+                           ((and provider model) (format "%s/%s" provider model))
+                           (model model)
+                           (t "-"))
+                    (if effort (format " (%s)" effort) "")))
+           (list (concat "  Auth: " (or auth "-")
+                    (if (and (stringp acct) (not (string-empty-p acct)))
+                        (format " (%s)" acct) "")))
+           (list (concat "  Ctx: "
+                    (if (numberp used) (jcode-emacs-panels--format-tokens used) "-")
+                    (if (and (numberp cap) (> cap 0))
+                        (format " / %s%s"
+                                (jcode-emacs-panels--format-tokens cap)
+                                (if ctx-pct (format " (%d%%)" ctx-pct) ""))
+                      "")))
+           (list (concat "  Dir: " (or (and (stringp dir)
+                                        (file-name-nondirectory
+                                         (directory-file-name dir)))
+                                   "-")
+                    (if branch (format "   %s" branch) "")))
+           ;; Todos section (TUI-style compact counts + pending items)
+           (when todos
+             (cons
+              (format "Todos: %d done / %d total" done-count (length todos))
+              (let* ((pending (cl-remove-if
+                               (lambda (todo)
+                                 (member (jcode-emacs-info--get todo "status")
+                                         '("completed" "done" "cancelled")))
+                               todos))
+                     (max-show 5)
+                     (shown (seq-take pending max-show)))
+                (append
+                 (mapcar (lambda (todo)
+                           (format "  ○ %s"
+                                   (jcode-emacs-info--value
+                                    (jcode-emacs-info--get todo "content"))))
+                         shown)
+                 (when (> (length pending) max-show)
+                   (list (format "  +%d more" (- (length pending)
+                                                 max-show))))))))
+           ;; Side panel + errors only when present
+           (when (jcode-emacs--session-last-error session)
+             (list (concat "Error: " (jcode-emacs--session-last-error session))))
+           (unless caps
+             (list "(no capabilities)")))))
     (concat (mapconcat #'identity lines "\n") "\n")))
+
+(defun jcode-emacs-info--git-branch (dir)
+  "Return the current git branch name in DIR, or nil."
+  (when (and (stringp dir) (not (string-empty-p dir)) (file-directory-p dir))
+    (let ((default-directory (file-name-as-directory dir)))
+      (ignore-errors
+        (string-trim
+         (car (process-lines "git" "branch" "--show-current")))))))
 
 (defun jcode-emacs-info--render-overview (session)
   "Render overview for SESSION into its buffer."
