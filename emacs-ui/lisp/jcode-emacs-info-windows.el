@@ -48,7 +48,10 @@ the previous one.")
 (defun jcode-emacs-info--posframe-available-p ()
   "Return non-nil when posframe can be used to show info windows."
   (and jcode-emacs-use-posframe
-       (fboundp 'posframe-show)
+       (or (fboundp 'posframe-show)
+           (and (eq jcode-emacs-use-posframe 'auto)
+                (ignore-errors (require 'posframe nil t))
+                (fboundp 'posframe-show)))
        (display-graphic-p)))
 
 (defun jcode-emacs-info--posframe-hide ()
