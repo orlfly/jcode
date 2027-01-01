@@ -296,9 +296,12 @@ window split so the content remains visible.  Returns BUF."
          (height (min max-rows (max 4 (+ 2 (length lines))))))
     (condition-case err
         (progn
+          ;; A freshly consed :position makes posframe's equal-cache miss
+          ;; every time, so the handler recomputes from the live window
+          ;; edges instead of returning a stale cached position.
           (posframe-show
            buf
-           :position (cons 0 0)
+           :position (list (float-time))
            :poshandler #'jcode-emacs-info--posframe-poshandler
            :min-width width
            :max-width max-cols
