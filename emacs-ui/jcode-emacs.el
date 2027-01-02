@@ -67,7 +67,7 @@ glyphs and key bindings."
   :type 'boolean
   :group 'jcode-emacs)
 
-(defcustom jcode-emacs-auto-info-windows '(overview)
+(defcustom jcode-emacs-auto-info-windows '(overview memory commits)
   "Info windows to open automatically when a session is opened or switched.
 Valid elements are the symbols `overview', `memory' and `commits'.
 Set to nil to disable automatic info windows.  Automatic windows never
