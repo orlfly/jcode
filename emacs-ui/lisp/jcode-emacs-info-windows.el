@@ -68,15 +68,39 @@ recomputes from live window edges."
                 (min 40 (max 8 (/ frame-h 20)))))))
     (cons x y)))
 
+(defvar-local jcode-emacs-info--anchor-window nil
+  "Window the info posframe is currently anchored to, or nil.
+Splitting a window clones it and keeps it displaying the same
+buffer; the parameter marks which clone the posframe follows.")
+
+(defun jcode-emacs-info--mark-anchor-window (win)
+  "Mark WIN as the anchor window for the info posframe."
+  (setq jcode-emacs-info--anchor-window win)
+  (when (window-live-p win)
+    (set-window-parameter win 'jcode-emacs-info-anchor t)))
+
 (defun jcode-emacs-info--transcript-window ()
-  "Return the window showing the current session's transcript, or nil."
+  "Return the window anchoring the info posframe, or nil.
+Prefers the window explicitly marked as the anchor (so emacs
+splits keep the binding), then any window showing the current
+session's transcript buffer.  A dead marked window falls back to
+re-anchoring on the remaining transcript windows."
   (when (fboundp 'jcode-emacs-session-current)
     (let ((session (jcode-emacs-session-current)))
       (when (jcode-emacs--session-p session)
-        (let ((buf (jcode-emacs--session-buffer session)))
-          (when (and (buffer-live-p buf)
-                     (window-live-p (get-buffer-window buf)))
-            (get-buffer-window buf)))))))
+        (let ((marked (and (window-live-p jcode-emacs-info--anchor-window)
+                           (eq (window-frame jcode-emacs-info--anchor-window)
+                               (selected-frame))
+                           (window-parameter jcode-emacs-info--anchor-window
+                                             'jcode-emacs-info-anchor)
+                           jcode-emacs-info--anchor-window)))
+          (or marked
+              (let ((buf (jcode-emacs--session-buffer session)))
+                (when (and (buffer-live-p buf)
+                           (window-live-p (get-buffer-window buf)))
+                  (let ((win (get-buffer-window buf)))
+                    (jcode-emacs-info--mark-anchor-window win)
+                    win)))))))))
 
 (defun jcode-emacs-info--anchor-window-right-x ()
   "Return the anchor window's right edge in pixels, or nil."
@@ -260,6 +284,10 @@ message instead of signaling."
     (let ((existing (get-buffer-window buf)))
       (cond
        ((jcode-emacs-info--posframe-available-p)
+        ;; Bind the posframe to the transcript window as it looks right
+        ;; now, so later emacs splits keep following this anchor.
+        (when-let ((win (jcode-emacs-info--transcript-window)))
+          (jcode-emacs-info--mark-anchor-window win))
         (jcode-emacs-info--posframe-display buf))
        (existing
         (unless no-select
