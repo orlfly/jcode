@@ -43,7 +43,8 @@ the previous one.")
 
 (declare-function posframe-show "posframe")
 (declare-function posframe-hide "posframe")
-(declare-function posframe-frame "posframe")
+(defvar posframe--frame nil
+  "Posframe's child frame; buffer-local in posframe buffers.")
 (defvar posframe--last-poshandler-info nil
   "Posframe's position-cache key; defined by posframe.")
 
@@ -726,12 +727,13 @@ Runs from `window-configuration-change-hook': splits, deletes and
 resizes reposition the posframe so it keeps hugging the anchor
 window's right edge.  Cheap no-op when no posframe is showing."
   (when (and (jcode-emacs-info--posframe-available-p)
-             (buffer-live-p jcode-emacs-info--posframe-buffer)
-             (frame-live-p (posframe-frame jcode-emacs-info--posframe-buffer))
-             (frame-visible-p (posframe-frame jcode-emacs-info--posframe-buffer)))
-    (ignore-errors
-      (jcode-emacs-info--posframe-display
-       jcode-emacs-info--posframe-buffer))))
+             (buffer-live-p jcode-emacs-info--posframe-buffer))
+    (let ((child (with-current-buffer jcode-emacs-info--posframe-buffer
+                   posframe--frame)))
+      (when (and (frame-live-p child) (frame-visible-p child))
+        (ignore-errors
+          (jcode-emacs-info--posframe-display
+           jcode-emacs-info--posframe-buffer))))))
 
 (add-hook 'window-configuration-change-hook
           #'jcode-emacs-info-reposition-on-layout-change)
