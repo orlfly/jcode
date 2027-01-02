@@ -744,15 +744,23 @@ or an error string."
   "Re-anchor the visible info posframe after a window-layout change.
 Runs from `window-configuration-change-hook': splits, deletes and
 resizes reposition the posframe so it keeps hugging the anchor
-window's right edge.  Cheap no-op when no posframe is showing."
+window's right edge.  Cheap no-op when no posframe is showing.
+Skips events raised by the posframe's own child frame: re-showing
+from inside the child frame makes posframe take the child frame as
+its parent-frame (circular specification) and the fallback window
+split then runs inside the one-window child frame."
   (when (and (jcode-emacs-info--posframe-available-p)
-             (buffer-live-p jcode-emacs-info--posframe-buffer))
-    (let ((child (with-current-buffer jcode-emacs-info--posframe-buffer
-                   posframe--frame)))
-      (when (and (frame-live-p child) (frame-visible-p child))
-        (ignore-errors
-          (jcode-emacs-info--posframe-display
-           jcode-emacs-info--posframe-buffer))))))
+             ;; Not running inside a posframe child frame: re-showing
+             ;; from there makes posframe take the child frame as its
+             ;; parent-frame (circular specification) and the fallback
+             ;; window split runs in the one-window child frame.
+             (null (frame-parameter nil 'posframe-buffer))
+             (buffer-live-p jcode-emacs-info--posframe-buffer)
+             ;; Only react to the anchor window's own frame.
+             (window-live-p (jcode-emacs-info--transcript-window)))
+    (ignore-errors
+      (jcode-emacs-info--posframe-display
+       jcode-emacs-info--posframe-buffer))))
 
 (add-hook 'window-configuration-change-hook
           #'jcode-emacs-info-reposition-on-layout-change)
