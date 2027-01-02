@@ -356,8 +356,8 @@
           (let ((buf (jcode-emacs-info--render-overview session)))
             (let ((noninteractive nil))
               (jcode-emacs-info--posframe-display buf))
-            (should (eq (car shown) buf))
-            (should (eq jcode-emacs-info--posframe-buffer buf))))
+            (should (member buf shown))
+            (should (member buf jcode-emacs-info--posframe-buffers))))
       (jcode-emacs-test-info--cleanup-buffers)
       (jcode-emacs-test--cleanup ctx))))
 

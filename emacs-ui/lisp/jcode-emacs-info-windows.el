@@ -36,10 +36,11 @@ in graphical mode; otherwise info windows fall back to normal
 `display-buffer' behavior.  The variable is `defcustom'-ed in
 `jcode-emacs.el'.")
 
-(defvar jcode-emacs-info--posframe-buffer nil
-  "Buffer currently shown in the jcode info posframe, or nil.
-Only one info posframe exists at a time; showing another kind hides
-the previous one.")
+(defvar jcode-emacs-info--posframe-buffers nil
+  "List of buffers currently shown in jcode info posframes.
+Each info kind (overview/memory/commits) gets its own floating
+frame, mirroring the TUI's simultaneous widgets; frames stack
+vertically so they do not overlap.")
 
 (declare-function posframe-show "posframe")
 (declare-function posframe-hide "posframe")
@@ -62,12 +63,27 @@ recomputes from live window edges."
   (let* ((frame-w (plist-get info :parent-frame-width))
          (frame-h (plist-get info :parent-frame-height))
          (w (plist-get info :posframe-width))
+         (h (plist-get info :posframe-height))
          (anchor (jcode-emacs-info--anchor-window-right-x))
          (x (max 8 (- (or anchor (- frame-w 8)) w)))
-         (y (let ((top (jcode-emacs-info--anchor-window-top-y)))
-              (if top
-                  (min (max 0 top) (max 0 (- frame-h 100)))
-                (min 40 (max 8 (/ frame-h 20)))))))
+         ;; Stack visible info posframes vertically under the anchor
+         ;; top so multiple floats do not cover each other.
+         (stacked (remq
+                   (plist-get info :posframe-buffer)
+                   (seq-filter #'buffer-live-p
+                               jcode-emacs-info--posframe-buffers)))
+         (stack-px (apply #'+ 0
+                          (mapcar (lambda (other)
+                                    (+ (with-current-buffer other
+                                         (count-lines (point-min) (point-max)))
+                                       4))
+                                  stacked)))
+         (base-y (let ((top (jcode-emacs-info--anchor-window-top-y)))
+                   (if top
+                       (min (max 0 top) (max 0 (- frame-h 100)))
+                     (min 40 (max 8 (/ frame-h 20))))))
+         (y (min (max 0 (- frame-h h 8))
+                 (max 8 (+ base-y stack-px)))))
     (cons x y)))
 
 (defvar-local jcode-emacs-info--anchor-window nil
@@ -128,11 +144,18 @@ re-anchoring on the remaining transcript windows."
        (display-graphic-p)))
 
 (defun jcode-emacs-info--posframe-hide ()
-  "Hide the jcode info posframe if one is showing."
-  (when (and (fboundp 'posframe-hide)
-             (buffer-live-p jcode-emacs-info--posframe-buffer))
-    (ignore-errors (posframe-hide jcode-emacs-info--posframe-buffer)))
-  (setq jcode-emacs-info--posframe-buffer nil))
+  "Hide every jcode info posframe."
+  (dolist (buf jcode-emacs-info--posframe-buffers)
+    (when (and (fboundp 'posframe-hide) (buffer-live-p buf))
+      (ignore-errors (posframe-hide buf))))
+  (setq jcode-emacs-info--posframe-buffers nil))
+
+(defun jcode-emacs-info--posframe-hide-one (buf)
+  "Hide the info posframe showing BUF, if any."
+  (when (and (fboundp 'posframe-hide) (buffer-live-p buf))
+    (ignore-errors (posframe-hide buf)))
+  (setq jcode-emacs-info--posframe-buffers
+        (delete buf jcode-emacs-info--posframe-buffers)))
 
 (defvar jcode-emacs-auto-info-windows '(overview)
   "Info windows to open automatically on session open/switch.
@@ -315,8 +338,8 @@ message instead of signaling."
 Only one info posframe is visible at a time; a posframe showing another
 info buffer is hidden first.  On posframe errors degrade to a normal
 window split so the content remains visible.  Returns BUF."
-  (unless (eq jcode-emacs-info--posframe-buffer buf)
-    (jcode-emacs-info--posframe-hide))
+  ;; Keep other info posframes visible; each kind floats on its own.
+  (jcode-emacs-info--posframe-hide-one buf)
   (let* ((text (with-current-buffer buf (buffer-string)))
          (lines (split-string text "\n" t))
          ;; Content-driven width, clamped to a narrow floating card.
@@ -347,7 +370,8 @@ window split so the content remains visible.  Returns BUF."
            :border-color "gray40"
            :internal-border-width 1
            :accept-focus nil)
-          (setq jcode-emacs-info--posframe-buffer buf))
+          (setq jcode-emacs-info--posframe-buffers
+                (cons buf (delete buf jcode-emacs-info--posframe-buffers))))
       (error
        (message "jcode-emacs: posframe display failed: %s"
                 (error-message-string err))
@@ -766,12 +790,12 @@ split then runs inside the one-window child frame."
              ;; parent-frame (circular specification) and the fallback
              ;; window split runs in the one-window child frame.
              (null (frame-parameter nil 'posframe-buffer))
-             (buffer-live-p jcode-emacs-info--posframe-buffer)
              ;; Only react to the anchor window's own frame.
              (window-live-p (jcode-emacs-info--transcript-window)))
-    (ignore-errors
-      (jcode-emacs-info--posframe-display
-       jcode-emacs-info--posframe-buffer))))
+    (dolist (buf (seq-filter #'buffer-live-p
+                             jcode-emacs-info--posframe-buffers))
+      (ignore-errors
+        (jcode-emacs-info--posframe-display buf)))))
 
 (add-hook 'window-configuration-change-hook
           #'jcode-emacs-info-reposition-on-layout-change)
