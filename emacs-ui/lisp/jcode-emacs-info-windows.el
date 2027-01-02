@@ -43,13 +43,20 @@ the previous one.")
 
 (declare-function posframe-show "posframe")
 (declare-function posframe-hide "posframe")
+(defvar posframe--last-poshandler-info nil
+  "Posframe's position-cache key; defined by posframe.")
 
 (defun jcode-emacs-info--posframe-poshandler (info)
   "Position the info posframe at the transcript window's right edge.
 The transcript (chat) window of the current session is the anchor:
 the posframe's right edge hugs the transcript window's right edge,
 regardless of how the frame layout changes.  Falls back to the
-selected window, then to the frame's top-right corner."
+selected window, then to the frame's top-right corner.
+Also invalidates posframe's position cache so every show call
+recomputes from live window edges."
+  ;; Defeat posframe's equal-based position cache: rotating the stored
+  ;; info forces the next show to invoke this handler again.
+  (setq posframe--last-poshandler-info nil)
   (let* ((frame-w (plist-get info :parent-frame-width))
          (frame-h (plist-get info :parent-frame-height))
          (w (plist-get info :posframe-width))
@@ -296,12 +303,11 @@ window split so the content remains visible.  Returns BUF."
          (height (min max-rows (max 4 (+ 2 (length lines))))))
     (condition-case err
         (progn
-          ;; A freshly consed :position makes posframe's equal-cache miss
-          ;; every time, so the handler recomputes from the live window
-          ;; edges instead of returning a stale cached position.
+          ;; Integer position keeps posframe's internal arithmetic
+          ;; happy; the handler below defeats the position cache.
           (posframe-show
            buf
-           :position (list (float-time))
+           :position '(0 . 0)
            :poshandler #'jcode-emacs-info--posframe-poshandler
            :min-width width
            :max-width max-cols
