@@ -43,6 +43,7 @@ the previous one.")
 
 (declare-function posframe-show "posframe")
 (declare-function posframe-hide "posframe")
+(declare-function posframe-frame "posframe")
 (defvar posframe--last-poshandler-info nil
   "Posframe's position-cache key; defined by posframe.")
 
@@ -718,6 +719,22 @@ or an error string."
     buf))
 
 ;;; Refresh
+
+(defun jcode-emacs-info-reposition-on-layout-change ()
+  "Re-anchor the visible info posframe after a window-layout change.
+Runs from `window-configuration-change-hook': splits, deletes and
+resizes reposition the posframe so it keeps hugging the anchor
+window's right edge.  Cheap no-op when no posframe is showing."
+  (when (and (jcode-emacs-info--posframe-available-p)
+             (buffer-live-p jcode-emacs-info--posframe-buffer)
+             (frame-live-p (posframe-frame jcode-emacs-info--posframe-buffer))
+             (frame-visible-p (posframe-frame jcode-emacs-info--posframe-buffer)))
+    (ignore-errors
+      (jcode-emacs-info--posframe-display
+       jcode-emacs-info--posframe-buffer))))
+
+(add-hook 'window-configuration-change-hook
+          #'jcode-emacs-info-reposition-on-layout-change)
 
 (defun jcode-emacs-info-refresh ()
   "Refresh the current info buffer (`g').
