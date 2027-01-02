@@ -430,6 +430,25 @@ body without a redundant title or session id preamble."
            ;; Background tasks (TUI ⏳ compact section)
            (when (and (stringp bg-summary) (not (string-empty-p bg-summary)))
              (list (concat "⏳ " bg-summary)))
+           ;; Last turn token usage (TUI in/out status-line facts)
+           (let* ((turn-usage (jcode-emacs--session-last-turn-usage session))
+                  (tin (and (hash-table-p turn-usage)
+                            (jcode-emacs-info--get turn-usage "input")))
+                  (tout (and (hash-table-p turn-usage)
+                            (jcode-emacs-info--get turn-usage "output"))))
+             (when (and (numberp tin) (numberp tout))
+               (list (format "⇅ last turn: in %s / out %s"
+                             (jcode-emacs-panels--format-tokens tin)
+                             (jcode-emacs-panels--format-tokens tout)))))
+           ;; Side panel page titles (TUI side-panel summary row)
+           (let* ((side (jcode-emacs--session-side-panel session))
+                  (pages (append (jcode-emacs-info--get side "pages") nil)))
+             (when pages
+               (list (format "▤ side panel: %s"
+                             (mapconcat (lambda (page)
+                                          (or (jcode-emacs-info--get page "title")
+                                              "?"))
+                                        pages ", ")))))
            ;; Todos section (TUI-style compact counts + pending items)
            (when todos
              (cons
