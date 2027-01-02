@@ -511,19 +511,30 @@ window, `no-select' does not move focus, `none' only updates the buffer."
     (when (and (jcode-emacs-session--connection-live-p conn)
                (jcode-emacs-protocol-capability-p conn "runtime_info"))
       (ignore-errors
-        (jcode-emacs-protocol-request
-         conn "get_runtime_info"
-         (list (cons "session_id" (jcode-emacs--session-id session)))
-         (lambda (frame)
-           (cond
-            ((and (hash-table-p frame)
-                  (equal (gethash "ev" frame) "runtime_info"))
-             (jcode-emacs-info-handle-runtime-info session frame))
-            ((and (hash-table-p frame)
-                  (equal (gethash "ev" frame) "error"))
-             (let ((msg (or (gethash "message" frame) "unknown error")))
-               (message "jcode-emacs: get_runtime_info error: %s" msg)))))
-         5)))
+        (let ((retry-count 0))
+          (cl-labels ((request-info ()
+                       (jcode-emacs-protocol-request
+                        conn "get_runtime_info"
+                        (list (cons "session_id" (jcode-emacs--session-id session)))
+                        (lambda (frame)
+                          (cond
+                           ((and (hash-table-p frame)
+                                 (equal (gethash "ev" frame) "runtime_info"))
+                            (jcode-emacs-info-handle-runtime-info session frame))
+                           ((and (hash-table-p frame)
+                                 (equal (gethash "ev" frame) "error"))
+                            (let ((msg (or (gethash "message" frame) "unknown error")))
+                              ;; Startup race: the server parks get_runtime_info
+                              ;; until the model catalog arrives; one delayed
+                              ;; retry rides out slow daemon starts.
+                              (if (and (string-match-p "timed out" msg)
+                                       (< retry-count 1))
+                                  (progn
+                                    (setq retry-count (1+ retry-count))
+                                    (run-at-time 3 nil #'request-info))
+                                (message "jcode-emacs: get_runtime_info error: %s"
+                                         msg)))))))))
+            (request-info)))))
     (jcode-emacs-info--display-result buf display)))
 
 ;;; Memory
